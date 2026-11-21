@@ -89,6 +89,7 @@ func main() {
 	var seedPaths stringList
 	fetch := flag.Bool("fetch", false, "download files from peers (can be combined with --seed)")
 	var wantHashes stringList
+	tui := flag.Bool("tui", false, "launch the interactive TUI (default when no mode is given)")
 	listen := flag.String("listen", defaultListenAddr, "TCP listen address (host:port)")
 	storage := flag.String("storage", defaultStorageDir, "directory for blueprints and downloads")
 	chunkSize := flag.Uint("chunk-size", defaultChunkSize, "chunk size in bytes")
@@ -99,103 +100,73 @@ func main() {
 	flag.Var(&wantHashes, "infohash", "only fetch these info hashes (repeatable; default: all discovered)")
 	flag.Parse()
 
-	if len(seedPaths) == 0 && !*fetch {
-		log.Fatal("choose --seed <file> or --fetch")
+	headless := len(seedPaths) > 0 || *fetch
+	if !*tui && !headless && !stdinIsTTY() {
+		log.Fatal("choose --seed <file> or --fetch (or --tui for interactive mode)")
 	}
 	if *chunkSize == 0 || *chunkSize > uint(MaxChunkSize) {
 		log.Fatalf("chunk size must be between 1 and %d bytes", MaxChunkSize)
 	}
 
-	// One logger for the whole process; a TUI can replace this with a discard
-	// or file logger before doing anything else.
-	logger := loggerOr(nil)
-
-	app, err := NewFileShareApp(*listen, *storage)
-	if err != nil {
-		log.Fatal(err)
+	opts := runtimeOpts{
+		Listen:       *listen,
+		Storage:      *storage,
+		ChunkSize:    uint32(*chunkSize),
+		SeedPaths:    seedPaths,
+		Fetch:        *fetch,
+		WantHashes:   wantHashes,
+		ManualPeers:  peers,
+		UseDiscovery: *useDiscovery,
+		AutoFetch:    !*tui,
 	}
-	app.SetLogger(logger)
 
-	for _, path := range seedPaths {
-		b, err := app.LoadSeedFile(path, uint32(*chunkSize))
+	if *tui || !headless {
+		logger := newTUILogger(tuiLogLimit)
+		opts.Logger = logger
+		rt, err := newRuntime(opts)
 		if err != nil {
 			log.Fatal(err)
 		}
-		log.Printf("seeding %s (%d bytes, %d chunks), info hash %s",
-			b.FileName, b.FileSize, len(b.Hashes), b.InfoHash)
-	}
-	if *fetch {
-		log.Printf("fetching; waiting for blueprints from peers")
-	}
-
-	app.Start()
-
-	// An explicit --infohash is requested up front so it also works with
-	// --discovery=false: a seeder ignores unsolicited blueprints, but an
-	// explicit Fetch is always honoured on connect.
-	filter := make(map[string]bool)
-	for _, h := range wantHashes {
-		h = strings.ToLower(strings.TrimSpace(h))
-		filter[h] = true
-		if err := app.Fetch(h); err != nil {
-			log.Fatalf("invalid --infohash %q: %v", h, err)
+		feed := startEventFeed(rt.App, tuiEventLimit)
+		if err := runTUI(rt, feed, logger); err != nil {
+			log.Printf("TUI: %v", err)
 		}
+		feed.Stop()
+		rt.Shutdown()
+		return
 	}
+
+	rt, err := newRuntime(opts)
+	if err != nil {
+		log.Fatal(err)
+	}
+	go logAppEvents(rt.ctx, rt.App)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-
-	tracker := newDialTracker()
-	for _, addr := range peers {
-		go connectLoop(ctx, app, tracker, addr)
-	}
-
-	var discovery *UDPDiscovery
-	if *useDiscovery {
-		announceAddr := dialableAddr(*listen, nil)
-		discovery = NewUDPDiscovery(announceAddr, 3*time.Second)
-		discovery.SetLogger(logger)
-		discovery.SetFiles(app.Stubs())
-
-		if err := discovery.Start(); err != nil {
-			log.Printf("UDP discovery unavailable: %v (use --peer to connect manually)", err)
-			discovery = nil
-		} else {
-			log.Printf("discovery listening on %s, announcing %s", MulticastGroup, announceAddr)
-			go discoverLoop(ctx, app, discovery, tracker, announceAddr)
-			go refreshStubs(ctx, app, discovery)
-		}
-	}
-
-	if *fetch && discovery != nil {
-		go fetchLoop(ctx, app, discovery, filter)
-	}
-	go logAppEvents(ctx, app)
-
 	<-ctx.Done()
-	log.Println("shutting down")
+	rt.logf("shutting down")
+	rt.Shutdown()
+}
 
-	if discovery != nil {
-		discovery.Stop()
-		discovery.Wait()
-	}
-	if err := app.Stop(); err != nil {
-		log.Printf("stop app: %v", err)
-	}
-	app.Wait()
+// stdinIsTTY keeps the old "choose a mode" error for scripts and CI. Only an
+// interactive terminal gets the no-flags TUI default.
+func stdinIsTTY() bool {
+	info, err := os.Stdin.Stat()
+	return err == nil && (info.Mode()&os.ModeCharDevice) != 0
 }
 
 // connectLoop keeps trying one manually supplied peer until it connects or
 // the process is interrupted. A failed first attempt is normal, so retrying is
 // friendlier than making the user restart us.
-func connectLoop(ctx context.Context, app *FileShareApp, tracker *dialTracker, addr string) {
+func connectLoop(ctx context.Context, app *FileShareApp, tracker *dialTracker, addr string, logf func(string, ...any)) {
 	for {
 		if tracker.tryManual(addr) {
 			if err := app.swarm.Dial(addr); err != nil {
-				log.Printf("dial %s: %v (retrying)", addr, err)
+				logf("dial %s: %v (retrying)", addr, err)
 			} else {
 				tracker.markConnected(addr)
-				log.Printf("connected to peer %s", addr)
+				logf("connected to peer %s", addr)
 				return
 			}
 		}
@@ -209,7 +180,7 @@ func connectLoop(ctx context.Context, app *FileShareApp, tracker *dialTracker, a
 }
 
 // discoverLoop turns announced addresses into outbound connections.
-func discoverLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, tracker *dialTracker, selfAddr string) {
+func discoverLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, tracker *dialTracker, selfAddr string, logf func(string, ...any)) {
 	for {
 		select {
 		case addr, ok := <-d.Discover():
@@ -222,11 +193,11 @@ func discoverLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, track
 
 			go func(a string) {
 				if err := app.swarm.Dial(a); err != nil {
-					log.Printf("discovered peer %s: %v", a, err)
+					logf("discovered peer %s: %v", a, err)
 					return
 				}
 				tracker.markConnected(a)
-				log.Printf("connected to discovered peer %s", a)
+				logf("connected to discovered peer %s", a)
 			}(addr)
 
 		case <-ctx.Done():
@@ -251,10 +222,9 @@ func refreshStubs(ctx context.Context, app *FileShareApp, d *UDPDiscovery) {
 	}
 }
 
-// fetchLoop turns discovered file stubs into explicit Fetch requests. The app
-// also pushes blueprints on connect, so this mainly helps when a leecher joins
-// a peer it did not connect to directly.
-func fetchLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, filter map[string]bool) {
+// fetchLoop turns discovered file stubs into explicit Fetch requests. The TUI
+// leaves this off and drives Fetch itself.
+func fetchLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, filter map[string]bool, logf func(string, ...any)) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -277,7 +247,7 @@ func fetchLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, filter m
 				}
 				seen[cluster.InfoHash] = true
 				if err := app.Fetch(cluster.InfoHash); err != nil {
-					log.Printf("fetch %s: %v", shortHash(cluster.InfoHash), err)
+					logf("fetch %s: %v", shortHash(cluster.InfoHash), err)
 				}
 			}
 		case <-ctx.Done():

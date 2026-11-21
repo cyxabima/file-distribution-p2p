@@ -1,0 +1,390 @@
+package main
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"charm.land/bubbles/v2/progress"
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
+)
+
+const (
+	tuiTickInterval = 200 * time.Millisecond
+	tuiVisibleRows  = 8
+)
+
+type tuiMode int
+
+const (
+	modeNormal tuiMode = iota
+	modeSeed
+	modeFetch
+	modeConnect
+	modeHelp
+)
+
+type tickMsg struct{}
+
+type statusMsg struct {
+	text string
+	err  error
+}
+
+var (
+	tuiTitle  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86"))
+	tuiMuted  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	tuiActive = lipgloss.NewStyle().Foreground(lipgloss.Color("86")).Background(lipgloss.Color("236"))
+	tuiBad    = lipgloss.NewStyle().Foreground(lipgloss.Color("196"))
+	tuiGood   = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
+)
+
+// tuiModel is a thin view over appRuntime. It never mutates sessions directly;
+// every action goes through the public FileShareApp API.
+type tuiModel struct {
+	rt     *appRuntime
+	feed   *eventFeed
+	logger *tuiLogger
+
+	width, height int
+	focus         int // 0 = sessions, 1 = discovered
+	sessionIdx    int
+	discoveryIdx  int
+	mode          tuiMode
+	input         textinput.Model
+	status        string
+	showLogs      bool
+
+	sessions   []SessionView
+	discovered []ClusterView
+	events     []Event
+	logs       []string
+	peers      int
+}
+
+func newTUIModel(rt *appRuntime, feed *eventFeed, logger *tuiLogger) tuiModel {
+	input := textinput.New()
+	input.CharLimit = 512
+	input.SetWidth(60)
+	input.Prompt = "> "
+
+	m := tuiModel{
+		rt:     rt,
+		feed:   feed,
+		logger: logger,
+		input:  input,
+		status: "ready",
+	}
+	m.refresh()
+	return m
+}
+
+func (m tuiModel) Init() tea.Cmd {
+	return tea.Batch(
+		tea.RequestWindowSize,
+		tea.Tick(tuiTickInterval, func(time.Time) tea.Msg { return tickMsg{} }),
+	)
+}
+
+func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+
+	case tickMsg:
+		m.refresh()
+		return m, tea.Tick(tuiTickInterval, func(time.Time) tea.Msg { return tickMsg{} })
+
+	case statusMsg:
+		if msg.err != nil {
+			m.status = tuiBad.Render("error: " + msg.err.Error())
+		} else {
+			m.status = tuiGood.Render(msg.text)
+		}
+		return m, nil
+
+	case tea.KeyPressMsg:
+		if m.mode == modeHelp && msg.String() == "?" {
+			m.mode = modeNormal
+			return m, nil
+		}
+		if m.mode != modeNormal {
+			switch msg.String() {
+			case "esc":
+				m.mode = modeNormal
+				m.input.Blur()
+				m.input.Reset()
+				m.status = "cancelled"
+				return m, nil
+			case "enter":
+				return m, m.confirm()
+			}
+			var cmd tea.Cmd
+			m.input, cmd = m.input.Update(msg)
+			return m, cmd
+		}
+
+		switch msg.String() {
+		case "q", "ctrl+c":
+			return m, func() tea.Msg {
+				m.rt.Shutdown()
+				return tea.Quit()
+			}
+		case "?":
+			m.mode = modeHelp
+		case "a":
+			m.beginInput(modeSeed, "File path to seed: ", "")
+		case "f":
+			prefill := ""
+			if m.focus == 1 && m.discoveryIdx < len(m.discovered) {
+				prefill = m.discovered[m.discoveryIdx].InfoHash
+			}
+			m.beginInput(modeFetch, "Info hash to fetch: ", prefill)
+		case "c":
+			m.beginInput(modeConnect, "Peer host:port: ", "")
+		case "d":
+			if m.focus != 0 {
+				m.status = "switch to the sessions pane first (tab)"
+				return m, nil
+			}
+			if m.sessionIdx >= len(m.sessions) {
+				m.status = "no session selected"
+				return m, nil
+			}
+			s := m.sessions[m.sessionIdx]
+			hash, name := s.InfoHash, s.FileName
+			return m, func() tea.Msg {
+				if err := m.rt.App.RemoveSession(hash); err != nil {
+					return statusMsg{err: err}
+				}
+				return statusMsg{text: "dropped " + name + " (" + shortHash(hash) + ")"}
+			}
+		case "l":
+			m.showLogs = !m.showLogs
+		case "tab":
+			m.focus = 1 - m.focus
+		case "up", "k":
+			m.move(-1)
+		case "down", "j":
+			m.move(1)
+		}
+		return m, nil
+	}
+
+	return m, nil
+}
+
+func (m *tuiModel) beginInput(mode tuiMode, prompt, prefill string) {
+	m.mode = mode
+	m.input.Prompt = prompt
+	m.input.SetValue(prefill)
+	m.input.CursorEnd()
+	_ = m.input.Focus()
+	m.status = "enter to confirm, esc to cancel"
+}
+
+func (m *tuiModel) move(delta int) {
+	if m.focus == 0 {
+		m.sessionIdx = clampIndex(m.sessionIdx+delta, len(m.sessions))
+	} else {
+		m.discoveryIdx = clampIndex(m.discoveryIdx+delta, len(m.discovered))
+	}
+}
+
+func clampIndex(idx, length int) int {
+	if length == 0 {
+		return 0
+	}
+	if idx < 0 {
+		return 0
+	}
+	if idx >= length {
+		return length - 1
+	}
+	return idx
+}
+
+func (m *tuiModel) confirm() tea.Cmd {
+	value := strings.TrimSpace(m.input.Value())
+	mode := m.mode
+	m.mode = modeNormal
+	m.input.Blur()
+	m.input.Reset()
+
+	if value == "" {
+		m.status = "cancelled (empty input)"
+		return nil
+	}
+	if mode == modeHelp {
+		return nil
+	}
+
+	return func() tea.Msg {
+		switch mode {
+		case modeSeed:
+			b, err := m.rt.App.AddSeed(value, m.rt.Opts.ChunkSize)
+			if err != nil {
+				return statusMsg{err: err}
+			}
+			return statusMsg{text: fmt.Sprintf("seeding %s (%s)", b.FileName, shortHash(b.InfoHash))}
+		case modeFetch:
+			hash := strings.ToLower(value)
+			if err := m.rt.App.Fetch(hash); err != nil {
+				return statusMsg{err: err}
+			}
+			return statusMsg{text: "requested " + shortHash(hash)}
+		case modeConnect:
+			if err := m.rt.App.swarm.Dial(value); err != nil {
+				return statusMsg{err: err}
+			}
+			return statusMsg{text: "connected to " + value}
+		}
+		return nil
+	}
+}
+
+func (m *tuiModel) refresh() {
+	m.sessions = m.rt.App.Sessions()
+	m.discovered = nil
+	if m.rt.Discovery != nil {
+		m.discovered = m.rt.Discovery.Clusters()
+	}
+	m.events = m.feed.Snapshot(tuiVisibleRows)
+	m.logs = m.logger.Snapshot(tuiVisibleRows)
+	m.peers = len(m.rt.App.swarm.Peers())
+	m.sessionIdx = clampIndex(m.sessionIdx, len(m.sessions))
+	m.discoveryIdx = clampIndex(m.discoveryIdx, len(m.discovered))
+}
+
+func (m tuiModel) View() tea.View {
+	v := tea.NewView(m.render())
+	v.AltScreen = true
+	v.WindowTitle = "P2P File Share"
+	return v
+}
+
+func (m tuiModel) render() string {
+	var b strings.Builder
+
+	discovery := "off"
+	if m.rt.Discovery != nil {
+		discovery = "on"
+	}
+	fmt.Fprintf(&b, "%s  listen=%s  discovery=%s  peers=%d\n",
+		tuiTitle.Render("P2P FILE SHARE"), m.rt.Opts.Listen, discovery, m.peers)
+	fmt.Fprintf(&b, "%s\n", tuiMuted.Render(strings.Repeat("─", 60)))
+
+	b.WriteString(tuiTitle.Render("SESSIONS"))
+	if m.focus == 0 {
+		b.WriteString(tuiMuted.Render("  (tab: discovered)"))
+	}
+	b.WriteByte('\n')
+	if len(m.sessions) == 0 {
+		b.WriteString(tuiMuted.Render("  no sessions; press 'a' to seed a file\n"))
+	}
+	for i, s := range m.sessions {
+		line := fmt.Sprintf("  %-18s %-11s %3d/%-3d %s", truncate(s.FileName, 18), s.Role, s.ChunksDone, s.ChunksTotal, bar(s))
+		if i == m.sessionIdx {
+			line = tuiActive.Render(line)
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteByte('\n')
+
+	b.WriteString(tuiTitle.Render("DISCOVERED FILES"))
+	if m.focus == 1 {
+		b.WriteString(tuiMuted.Render("  (tab: sessions)"))
+	}
+	b.WriteByte('\n')
+	if len(m.discovered) == 0 {
+		b.WriteString(tuiMuted.Render("  nothing announced yet\n"))
+	}
+	for i, c := range m.discovered {
+		line := fmt.Sprintf("  %s  %-18s %d peers", shortHash(c.InfoHash), truncate(c.FileName, 18), len(c.Peers))
+		if i == m.discoveryIdx {
+			line = tuiActive.Render(line)
+		}
+		b.WriteString(line + "\n")
+	}
+	b.WriteByte('\n')
+
+	b.WriteString(tuiTitle.Render("EVENTS"))
+	b.WriteByte('\n')
+	if len(m.events) == 0 {
+		b.WriteString(tuiMuted.Render("  waiting for activity...\n"))
+	}
+	for _, e := range m.events {
+		b.WriteString("  " + formatEvent(e) + "\n")
+	}
+	b.WriteByte('\n')
+
+	if m.showLogs {
+		b.WriteString(tuiTitle.Render("LOGS"))
+		b.WriteByte('\n')
+		for _, line := range m.logs {
+			b.WriteString("  " + truncate(line, 76) + "\n")
+		}
+		b.WriteByte('\n')
+	}
+
+	if m.mode == modeHelp {
+		b.WriteString(tuiTitle.Render("KEYS"))
+		b.WriteByte('\n')
+		b.WriteString("  a add seed   f fetch hash   d drop session   c connect peer\n")
+		b.WriteString("  up/down move   tab switch pane   l logs   ? close help   q quit\n\n")
+	} else if m.mode != modeNormal {
+		b.WriteString(m.input.View() + "\n\n")
+	}
+
+	b.WriteString(tuiMuted.Render("a seed | f fetch | d drop | c connect | tab pane | l logs | ? help | q quit"))
+	b.WriteByte('\n')
+	b.WriteString(m.status + "\n")
+	return b.String()
+}
+
+func bar(s SessionView) string {
+	p := progress.New(progress.WithWidth(16), progress.WithoutPercentage())
+	if s.ChunksTotal == 0 {
+		return p.ViewAs(0)
+	}
+	return p.ViewAs(float64(s.ChunksDone) / float64(s.ChunksTotal))
+}
+
+func formatEvent(e Event) string {
+	label := strings.ToUpper(string(e.Type))
+	switch e.Type {
+	case ChunkDownloaded:
+		return fmt.Sprintf("%-17s %s chunk %d (%d/%d)", label, shortHash(e.InfoHash), e.ChunkIndex, e.ChunksDone, e.ChunksTotal)
+	case DownloadComplete:
+		return tuiGood.Render(fmt.Sprintf("%-17s %s %s", label, shortHash(e.InfoHash), e.FileName))
+	case PieceServed:
+		return fmt.Sprintf("%-17s %s chunk %d -> %s", label, shortHash(e.InfoHash), e.ChunkIndex, e.PeerAddr)
+	case BlueprintLoaded:
+		return fmt.Sprintf("%-17s %s %s", label, shortHash(e.InfoHash), e.FileName)
+	case PeerConnected, PeerDisconnected:
+		return fmt.Sprintf("%-17s %s", label, e.PeerAddr)
+	default:
+		if e.Err != nil {
+			return tuiBad.Render(fmt.Sprintf("%-17s %v", label, e.Err))
+		}
+		return label
+	}
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	if n <= 1 {
+		return s[:n]
+	}
+	return s[:n-1] + "…"
+}
+
+func runTUI(rt *appRuntime, feed *eventFeed, logger *tuiLogger) error {
+	model := newTUIModel(rt, feed, logger)
+	_, err := tea.NewProgram(model).Run()
+	return err
+}
