@@ -57,11 +57,12 @@ type tuiModel struct {
 	status        string
 	showLogs      bool
 
-	sessions   []SessionView
-	discovered []ClusterView
-	events     []Event
-	logs       []string
-	peers      int
+	sessions       []SessionView
+	discovered     []ClusterView
+	events         []Event
+	logs           []string
+	peers          int
+	discoveryPeers int
 }
 
 func newTUIModel(rt *appRuntime, feed *eventFeed, logger *tuiLogger) tuiModel {
@@ -123,6 +124,9 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			var cmd tea.Cmd
 			m.input, cmd = m.input.Update(msg)
+			if m.mode == modeFetch {
+				m.status = m.hashHint(m.input.Value())
+			}
 			return m, cmd
 		}
 
@@ -131,6 +135,23 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, func() tea.Msg {
 				m.rt.Shutdown()
 				return tea.Quit()
+			}
+		case "enter":
+			if m.focus != 1 {
+				m.status = "switch to the discovered pane first (tab)"
+				return m, nil
+			}
+			if m.discoveryIdx >= len(m.discovered) {
+				m.status = "no discovered file selected"
+				return m, nil
+			}
+			c := m.discovered[m.discoveryIdx]
+			hash, name := c.InfoHash, c.FileName
+			return m, func() tea.Msg {
+				if err := m.rt.App.Fetch(hash); err != nil {
+					return statusMsg{err: err}
+				}
+				return statusMsg{text: "requested " + name + " (" + shortHash(hash) + ")"}
 			}
 		case "?":
 			m.mode = modeHelp
@@ -183,6 +204,72 @@ func (m *tuiModel) beginInput(mode tuiMode, prompt, prefill string) {
 	m.input.CursorEnd()
 	_ = m.input.Focus()
 	m.status = "enter to confirm, esc to cancel"
+	if mode == modeFetch {
+		m.status = m.hashHint(prefill)
+	}
+}
+
+// hashHint shows which full hash a typed value resolves to, so a 12-character
+// prefix copied from the discovered list is never a mystery.
+func (m *tuiModel) hashHint(value string) string {
+	h, err := m.resolveHash(value)
+	if err != nil || h == "" {
+		return "enter to confirm, esc to cancel"
+	}
+	return "resolved: " + h + "  (enter to confirm)"
+}
+
+// resolveHash accepts a full 64-character hash or a unique prefix. The
+// discovered pane only displays 12 characters, so copying what you see must
+// still work.
+func (m *tuiModel) resolveHash(value string) (string, error) {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(value, "\"'")))
+	if h == "" {
+		return "", fmt.Errorf("select a discovered file, or paste the full 64-character hash")
+	}
+	if _, err := decodeInfoHash(h); err == nil {
+		return h, nil
+	}
+	if !isHexPrefix(h) {
+		return "", fmt.Errorf("info hash must be hexadecimal; select a discovered file or paste the full 64-character hash")
+	}
+
+	var matches []string
+	seen := make(map[string]bool)
+	add := func(candidate string) {
+		candidate = strings.ToLower(candidate)
+		if strings.HasPrefix(candidate, h) && !seen[candidate] {
+			seen[candidate] = true
+			matches = append(matches, candidate)
+		}
+	}
+	for _, c := range m.discovered {
+		add(c.InfoHash)
+	}
+	for _, s := range m.sessions {
+		add(s.InfoHash)
+	}
+
+	switch len(matches) {
+	case 0:
+		return "", fmt.Errorf("no discovered file matches %q; select a row or paste the full 64-character hash", h)
+	case 1:
+		return matches[0], nil
+	default:
+		return "", fmt.Errorf("ambiguous hash %q: %d files match; paste more characters", h, len(matches))
+	}
+}
+
+func isHexPrefix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
+			return false
+		}
+	}
+	return true
 }
 
 func (m *tuiModel) move(delta int) {
@@ -230,11 +317,14 @@ func (m *tuiModel) confirm() tea.Cmd {
 			}
 			return statusMsg{text: fmt.Sprintf("seeding %s (%s)", b.FileName, shortHash(b.InfoHash))}
 		case modeFetch:
-			hash := strings.ToLower(value)
+			hash, err := m.resolveHash(value)
+			if err != nil {
+				return statusMsg{err: err}
+			}
 			if err := m.rt.App.Fetch(hash); err != nil {
 				return statusMsg{err: err}
 			}
-			return statusMsg{text: "requested " + shortHash(hash)}
+			return statusMsg{text: "requested " + shortHash(hash) + " (" + hash + ")"}
 		case modeConnect:
 			if err := m.rt.App.swarm.Dial(value); err != nil {
 				return statusMsg{err: err}
@@ -254,6 +344,13 @@ func (m *tuiModel) refresh() {
 	m.events = m.feed.Snapshot(tuiVisibleRows)
 	m.logs = m.logger.Snapshot(tuiVisibleRows)
 	m.peers = len(m.rt.App.swarm.Peers())
+	uniquePeers := make(map[string]bool)
+	for _, c := range m.discovered {
+		for _, addr := range c.Peers {
+			uniquePeers[addr] = true
+		}
+	}
+	m.discoveryPeers = len(uniquePeers)
 	m.sessionIdx = clampIndex(m.sessionIdx, len(m.sessions))
 	m.discoveryIdx = clampIndex(m.discoveryIdx, len(m.discovered))
 }
@@ -270,11 +367,17 @@ func (m tuiModel) render() string {
 
 	discovery := "off"
 	if m.rt.Discovery != nil {
-		discovery = "on"
+		discovery = fmt.Sprintf("on (%d files, %d peers)", len(m.discovered), m.discoveryPeers)
+	} else if m.rt.DiscoveryErr != nil {
+		discovery = "unavailable"
 	}
 	fmt.Fprintf(&b, "%s  listen=%s  discovery=%s  peers=%d\n",
 		tuiTitle.Render("P2P FILE SHARE"), m.rt.Opts.Listen, discovery, m.peers)
 	fmt.Fprintf(&b, "%s\n", tuiMuted.Render(strings.Repeat("─", 60)))
+	if m.rt.DiscoveryErr != nil {
+		b.WriteString(tuiBad.Render(fmt.Sprintf("  discovery: %s — use --peer host:port --infohash <hash> (see 'l' logs)\n",
+			truncate(m.rt.DiscoveryErr.Error(), 72))))
+	}
 
 	b.WriteString(tuiTitle.Render("SESSIONS"))
 	if m.focus == 0 {
@@ -295,11 +398,17 @@ func (m tuiModel) render() string {
 
 	b.WriteString(tuiTitle.Render("DISCOVERED FILES"))
 	if m.focus == 1 {
-		b.WriteString(tuiMuted.Render("  (tab: sessions)"))
+		b.WriteString(tuiMuted.Render("  (enter: download · tab: sessions)"))
 	}
 	b.WriteByte('\n')
 	if len(m.discovered) == 0 {
-		b.WriteString(tuiMuted.Render("  nothing announced yet\n"))
+		msg := "  nothing announced yet"
+		if !m.rt.Opts.UseDiscovery {
+			msg = "  discovery disabled (--discovery=false); add a peer with 'c', then fetch with 'f'"
+		} else if m.rt.DiscoveryErr != nil {
+			msg = "  multicast unavailable; add a peer with 'c', then fetch with 'f' (see 'l' logs)"
+		}
+		b.WriteString(tuiMuted.Render(msg + "\n"))
 	}
 	for i, c := range m.discovered {
 		line := fmt.Sprintf("  %s  %-18s %d peers", shortHash(c.InfoHash), truncate(c.FileName, 18), len(c.Peers))
@@ -332,13 +441,13 @@ func (m tuiModel) render() string {
 	if m.mode == modeHelp {
 		b.WriteString(tuiTitle.Render("KEYS"))
 		b.WriteByte('\n')
-		b.WriteString("  a add seed   f fetch hash   d drop session   c connect peer\n")
-		b.WriteString("  up/down move   tab switch pane   l logs   ? close help   q quit\n\n")
+		b.WriteString("  a add seed   f fetch hash   enter download selected   d drop session\n")
+		b.WriteString("  c connect peer   up/down move   tab switch pane   l logs   ? close help   q quit\n\n")
 	} else if m.mode != modeNormal {
 		b.WriteString(m.input.View() + "\n\n")
 	}
 
-	b.WriteString(tuiMuted.Render("a seed | f fetch | d drop | c connect | tab pane | l logs | ? help | q quit"))
+	b.WriteString(tuiMuted.Render("a seed | f fetch | enter download | d drop | c connect | tab pane | l logs | ? help | q quit"))
 	b.WriteByte('\n')
 	b.WriteString(m.status + "\n")
 	return b.String()

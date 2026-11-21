@@ -26,11 +26,12 @@ type runtimeOpts struct {
 // appRuntime owns the app, discovery and all background loops. Both frontends
 // drive the same object, so lifecycle and shutdown behave identically.
 type appRuntime struct {
-	App       *FileShareApp
-	Discovery *UDPDiscovery
-	Tracker   *dialTracker
-	Opts      runtimeOpts
-	Filter    map[string]bool
+	App          *FileShareApp
+	Discovery    *UDPDiscovery
+	DiscoveryErr error // set when the multicast group could not be joined
+	Tracker      *dialTracker
+	Opts         runtimeOpts
+	Filter       map[string]bool
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -95,6 +96,7 @@ func newRuntime(opts runtimeOpts) (*appRuntime, error) {
 		d.SetFiles(app.Stubs())
 
 		if err := d.Start(); err != nil {
+			rt.DiscoveryErr = err
 			opts.Logger.Printf("UDP discovery unavailable: %v (use --peer to connect manually)", err)
 		} else {
 			rt.Discovery = d
