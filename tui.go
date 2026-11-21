@@ -2,9 +2,11 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/filepicker"
 	"charm.land/bubbles/v2/progress"
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
@@ -14,6 +16,9 @@ import (
 const (
 	tuiTickInterval = 200 * time.Millisecond
 	tuiVisibleRows  = 8
+	// The picker lives in the dialog area of the dashboard, so it must not
+	// claim the whole terminal the way filepicker's AutoHeight would.
+	pickerRows = 8
 )
 
 type tuiMode int
@@ -23,6 +28,8 @@ const (
 	modeSeed
 	modeFetch
 	modeBlueprint
+	modeSeedPicker
+	modeBlueprintPicker
 	modeConnect
 	modeHelp
 )
@@ -55,6 +62,7 @@ type tuiModel struct {
 	discoveryIdx  int
 	mode          tuiMode
 	input         textinput.Model
+	picker        filepicker.Model
 	status        string
 	showLogs      bool
 
@@ -94,6 +102,9 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height
+		// The picker keeps its own bounded height (AutoHeight is off), but it
+		// still needs the resize to recompute its visible index range.
+		m.picker, _ = m.picker.Update(msg)
 
 	case tickMsg:
 		m.refresh()
@@ -111,6 +122,9 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.mode == modeHelp && msg.String() == "?" {
 			m.mode = modeNormal
 			return m, nil
+		}
+		if m.isPickerMode() {
+			return m.updatePicker(msg)
 		}
 		if m.mode != modeNormal {
 			switch msg.String() {
@@ -157,7 +171,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		case "?":
 			m.mode = modeHelp
 		case "a":
-			m.beginInput(modeSeed, "File path to seed: ", "")
+			return m, m.beginPicker(modeSeedPicker)
 		case "f":
 			prefill := ""
 			if m.focus == 1 && m.discoveryIdx < len(m.discovered) {
@@ -165,11 +179,7 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.beginInput(modeFetch, "Info hash to fetch: ", prefill)
 		case "b":
-			prefill := ""
-			if m.focus == 1 && m.discoveryIdx < len(m.discovered) {
-				prefill = m.discovered[m.discoveryIdx].InfoHash
-			}
-			m.beginInput(modeBlueprint, "Blueprint hash or path: ", prefill)
+			return m, m.beginPicker(modeBlueprintPicker)
 		case "c":
 			m.beginInput(modeConnect, "Peer host:port: ", "")
 		case "d":
@@ -201,7 +211,101 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// filepicker's asynchronous directory reads arrive as its own internal
+	// message type. Without forwarding them the browser stays empty.
+	if m.isPickerMode() {
+		var cmd tea.Cmd
+		m.picker, cmd = m.picker.Update(msg)
+		return m, cmd
+	}
 	return m, nil
+}
+
+func (m tuiModel) isPickerMode() bool {
+	return m.mode == modeSeedPicker || m.mode == modeBlueprintPicker
+}
+
+// beginPicker opens a browser for the requested action. Seeding accepts any
+// file; blueprint loading only offers .json manifests and starts in storage.
+func (m *tuiModel) beginPicker(mode tuiMode) tea.Cmd {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		home = "."
+	}
+
+	p := filepicker.New()
+	p.CurrentDirectory = home
+	p.AutoHeight = false // keep the browser inside the dashboard's dialog area
+	p.SetHeight(pickerRows)
+	p.ShowPermissions = false
+	if mode == modeBlueprintPicker {
+		start := m.rt.storagePath()
+		if info, err := os.Stat(start); err != nil || !info.IsDir() {
+			start = home
+		}
+		p.CurrentDirectory = start
+		p.AllowedTypes = []string{".json"}
+	}
+
+	m.picker = p
+	m.mode = mode
+	m.status = "enter open/select · t type path · esc cancel"
+	// Opening a browser must actually read the directory; without this the
+	// freshly created picker renders "No Files Found".
+	return m.picker.Init()
+}
+
+// updatePicker routes keys through the filepicker while reserving esc for
+// "leave the browser" (the picker's own Back binding also includes esc, so it
+// must never see that key) and t for the typed-path fallback.
+func (m tuiModel) updatePicker(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	switch msg.String() {
+	case "esc":
+		m.mode = modeNormal
+		m.status = "cancelled"
+		return m, nil
+	case "t":
+		if m.mode == modeSeedPicker {
+			m.beginInput(modeSeed, "File path to seed: ", "")
+		} else {
+			m.beginInput(modeBlueprint, "Blueprint hash or path: ", "")
+		}
+		return m, nil
+	}
+
+	var cmd tea.Cmd
+	m.picker, cmd = m.picker.Update(msg)
+	if selected, path := m.picker.DidSelectFile(msg); selected {
+		mode := m.mode
+		m.mode = modeNormal
+		m.status = "loading " + path
+		if mode == modeSeedPicker {
+			return m, m.seedAction(path)
+		}
+		return m, m.blueprintAction(path)
+	}
+	return m, cmd
+}
+
+// seedAction and blueprintAction are shared by the typed dialog and the
+// browser so both paths run exactly the same app API.
+func (m tuiModel) seedAction(path string) tea.Cmd {
+	return func() tea.Msg {
+		b, err := m.rt.App.AddSeed(path, m.rt.Opts.ChunkSize)
+		if err != nil {
+			return statusMsg{err: err}
+		}
+		return statusMsg{text: fmt.Sprintf("seeding %s (%s)", b.FileName, shortHash(b.InfoHash))}
+	}
+}
+
+func (m tuiModel) blueprintAction(path string) tea.Cmd {
+	return func() tea.Msg {
+		if err := m.rt.App.FetchFromBlueprint(path); err != nil {
+			return statusMsg{err: err}
+		}
+		return statusMsg{text: "loaded blueprint " + path}
+	}
 }
 
 func (m *tuiModel) beginInput(mode tuiMode, prompt, prefill string) {
@@ -303,14 +407,15 @@ func (m *tuiModel) confirm() tea.Cmd {
 		return nil
 	}
 
+	switch mode {
+	case modeSeed:
+		return m.seedAction(value)
+	case modeBlueprint:
+		return m.blueprintAction(value)
+	}
+
 	return func() tea.Msg {
 		switch mode {
-		case modeSeed:
-			b, err := m.rt.App.AddSeed(value, m.rt.Opts.ChunkSize)
-			if err != nil {
-				return statusMsg{err: err}
-			}
-			return statusMsg{text: fmt.Sprintf("seeding %s (%s)", b.FileName, shortHash(b.InfoHash))}
 		case modeFetch:
 			hash, err := m.resolveHash(value)
 			if err != nil {
@@ -320,11 +425,6 @@ func (m *tuiModel) confirm() tea.Cmd {
 				return statusMsg{err: err}
 			}
 			return statusMsg{text: "requested " + shortHash(hash) + " (" + hash + ")"}
-		case modeBlueprint:
-			if err := m.rt.App.FetchFromBlueprint(value); err != nil {
-				return statusMsg{err: err}
-			}
-			return statusMsg{text: "loaded blueprint " + value}
 		case modeConnect:
 			if err := m.rt.App.swarm.Dial(value); err != nil {
 				return statusMsg{err: err}
@@ -395,7 +495,7 @@ func (m tuiModel) render() string {
 	}
 	b.WriteByte('\n')
 	if len(m.sessions) == 0 {
-		b.WriteString(tuiMuted.Render("  no sessions; press 'a' to seed a file\n"))
+		b.WriteString(tuiMuted.Render("  no sessions; press 'a' to browse a file to seed\n"))
 	}
 	for i, s := range m.sessions {
 		line := fmt.Sprintf("  %-18s %-11s %3d/%-3d %s", truncate(s.FileName, 18), s.Role, s.ChunksDone, s.ChunksTotal, bar(s))
@@ -451,14 +551,26 @@ func (m tuiModel) render() string {
 	if m.mode == modeHelp {
 		b.WriteString(tuiTitle.Render("KEYS"))
 		b.WriteByte('\n')
-		b.WriteString("  a add seed   f fetch hash   b load blueprint   enter download selected\n")
+		b.WriteString("  a browse files to seed   b browse blueprints (.json)\n")
+		b.WriteString("  t type a path in a browser   f fetch hash   enter download selected\n")
 		b.WriteString("  d drop session   c connect peer   up/down move   tab switch pane\n")
 		b.WriteString("  l logs   ? close help   q quit\n\n")
+	} else if m.isPickerMode() {
+		label := "SELECT FILE TO SEED"
+		if m.mode == modeBlueprintPicker {
+			label = "SELECT BLUEPRINT (.json)"
+		}
+		b.WriteString(tuiTitle.Render(label))
+		b.WriteString(tuiMuted.Render("  dir=" + m.picker.CurrentDirectory))
+		b.WriteByte('\n')
+		b.WriteString(m.picker.View())
+		b.WriteString("\n")
+		b.WriteString(tuiMuted.Render("  ↑/↓ move · ←/backspace back · enter open/select · t type path · esc cancel\n\n"))
 	} else if m.mode != modeNormal {
 		b.WriteString(m.input.View() + "\n\n")
 	}
 
-	b.WriteString(tuiMuted.Render("a seed | f fetch | b blueprint | enter download | d drop | c connect | tab pane | l logs | ? help | q quit"))
+	b.WriteString(tuiMuted.Render("a browse | b blueprints | f hash | enter download | d drop | c connect | tab pane | l logs | ? help | q quit"))
 	b.WriteByte('\n')
 	b.WriteString(m.status + "\n")
 	return b.String()
