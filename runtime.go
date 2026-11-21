@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -16,6 +17,7 @@ type runtimeOpts struct {
 	ChunkSize    uint32
 	SeedPaths    []string
 	Fetch        bool
+	Blueprints   []string
 	WantHashes   []string
 	ManualPeers  []string
 	UseDiscovery bool
@@ -73,6 +75,16 @@ func newRuntime(opts runtimeOpts) (*appRuntime, error) {
 		cancel:  cancel,
 	}
 
+	// Local blueprints install leecher sessions without waiting for a peer to
+	// push the manifest. They stay useful with --discovery=false too.
+	for _, ref := range opts.Blueprints {
+		if err := app.FetchFromBlueprint(ref); err != nil {
+			rt.Shutdown()
+			return nil, fmt.Errorf("blueprint %q: %w", ref, err)
+		}
+		opts.Logger.Printf("loaded local blueprint %s", ref)
+	}
+
 	// Explicit hashes are requested up front. This is what makes fetching work
 	// with --discovery=false: a seeder ignores unsolicited blueprints, but an
 	// explicit Fetch is always honoured on connect.
@@ -122,6 +134,15 @@ func (rt *appRuntime) goLoop(fn func(context.Context)) {
 
 func (rt *appRuntime) logf(format string, args ...any) {
 	rt.Opts.Logger.Printf(format, args...)
+}
+
+// storagePath is the absolute directory blueprints and downloads live in.
+func (rt *appRuntime) storagePath() string {
+	p, err := filepath.Abs(rt.Opts.Storage)
+	if err != nil {
+		return rt.Opts.Storage
+	}
+	return p
 }
 
 // Shutdown is idempotent and safe to call from any goroutine. It joins every

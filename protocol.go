@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
+	"strings"
 
 	"github.com/cyxabima/minimal-p2p-library-in-go/p2p"
 )
@@ -43,6 +44,20 @@ func decodeInfoHash(hash string) ([]byte, error) {
 		return nil, fmt.Errorf("invalid info hash %q", hash)
 	}
 	return raw, nil
+}
+
+// isHexPrefix reports whether s is a non-empty hexadecimal string. It is used
+// to reject garbage before trying to resolve a short info hash prefix.
+func isHexPrefix(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
+			return false
+		}
+	}
+	return true
 }
 
 // makePayload builds [type][hash 32B][body].

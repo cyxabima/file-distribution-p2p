@@ -88,6 +88,7 @@ func (t *dialTracker) markConnected(addr string) {
 func main() {
 	var seedPaths stringList
 	fetch := flag.Bool("fetch", false, "download files from peers (can be combined with --seed)")
+	var blueprintRefs stringList
 	var wantHashes stringList
 	tui := flag.Bool("tui", false, "launch the interactive TUI (default when no mode is given)")
 	listen := flag.String("listen", defaultListenAddr, "TCP listen address (host:port)")
@@ -97,12 +98,13 @@ func main() {
 	var peers addrList
 	flag.Var(&peers, "peer", "peer address host:port (repeatable)")
 	flag.Var(&seedPaths, "seed", "path to an existing file to seed (repeatable)")
+	flag.Var(&blueprintRefs, "blueprint", "start a download from a local blueprint: hash, prefix, or .json path (repeatable)")
 	flag.Var(&wantHashes, "infohash", "only fetch these info hashes (repeatable; default: all discovered)")
 	flag.Parse()
 
-	headless := len(seedPaths) > 0 || *fetch
+	headless := len(seedPaths) > 0 || *fetch || len(blueprintRefs) > 0
 	if !*tui && !headless && !stdinIsTTY() {
-		log.Fatal("choose --seed <file> or --fetch (or --tui for interactive mode)")
+		log.Fatal("choose --seed <file>, --fetch, --blueprint <hash>, or --tui")
 	}
 	if *chunkSize == 0 || *chunkSize > uint(MaxChunkSize) {
 		log.Fatalf("chunk size must be between 1 and %d bytes", MaxChunkSize)
@@ -114,6 +116,7 @@ func main() {
 		ChunkSize:    uint32(*chunkSize),
 		SeedPaths:    seedPaths,
 		Fetch:        *fetch,
+		Blueprints:   blueprintRefs,
 		WantHashes:   wantHashes,
 		ManualPeers:  peers,
 		UseDiscovery: *useDiscovery,

@@ -113,6 +113,13 @@ func (d *UDPDiscovery) Clusters() []ClusterView {
 	return d.registry.GetClusters()
 }
 
+// ID is the random identity of this discovery session. It is generated in
+// memory on every start and is never persisted; file identity is the info
+// hash, not this value.
+func (d *UDPDiscovery) ID() string {
+	return d.id
+}
+
 func (d *UDPDiscovery) ClusterPeers(infoHash string) []string {
 	return d.registry.ClusterPeers(infoHash)
 }

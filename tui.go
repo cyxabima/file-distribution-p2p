@@ -22,6 +22,7 @@ const (
 	modeNormal tuiMode = iota
 	modeSeed
 	modeFetch
+	modeBlueprint
 	modeConnect
 	modeHelp
 )
@@ -163,6 +164,12 @@ func (m tuiModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				prefill = m.discovered[m.discoveryIdx].InfoHash
 			}
 			m.beginInput(modeFetch, "Info hash to fetch: ", prefill)
+		case "b":
+			prefill := ""
+			if m.focus == 1 && m.discoveryIdx < len(m.discovered) {
+				prefill = m.discovered[m.discoveryIdx].InfoHash
+			}
+			m.beginInput(modeBlueprint, "Blueprint hash or path: ", prefill)
 		case "c":
 			m.beginInput(modeConnect, "Peer host:port: ", "")
 		case "d":
@@ -260,18 +267,6 @@ func (m *tuiModel) resolveHash(value string) (string, error) {
 	}
 }
 
-func isHexPrefix(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
-			return false
-		}
-	}
-	return true
-}
-
 func (m *tuiModel) move(delta int) {
 	if m.focus == 0 {
 		m.sessionIdx = clampIndex(m.sessionIdx+delta, len(m.sessions))
@@ -325,6 +320,11 @@ func (m *tuiModel) confirm() tea.Cmd {
 				return statusMsg{err: err}
 			}
 			return statusMsg{text: "requested " + shortHash(hash) + " (" + hash + ")"}
+		case modeBlueprint:
+			if err := m.rt.App.FetchFromBlueprint(value); err != nil {
+				return statusMsg{err: err}
+			}
+			return statusMsg{text: "loaded blueprint " + value}
 		case modeConnect:
 			if err := m.rt.App.swarm.Dial(value); err != nil {
 				return statusMsg{err: err}
@@ -373,7 +373,17 @@ func (m tuiModel) render() string {
 	}
 	fmt.Fprintf(&b, "%s  listen=%s  discovery=%s  peers=%d\n",
 		tuiTitle.Render("P2P FILE SHARE"), m.rt.Opts.Listen, discovery, m.peers)
+	node := "none"
+	if m.rt.Discovery != nil {
+		id := m.rt.Discovery.ID()
+		if len(id) > 8 {
+			id = id[:8]
+		}
+		node = id + "… (session)"
+	}
+	fmt.Fprintf(&b, "  storage=%s  node=%s\n", m.rt.storagePath(), node)
 	fmt.Fprintf(&b, "%s\n", tuiMuted.Render(strings.Repeat("─", 60)))
+	b.WriteString(tuiMuted.Render("  discovery list is in memory (~9s); blueprints and downloads live under storage\n"))
 	if m.rt.DiscoveryErr != nil {
 		b.WriteString(tuiBad.Render(fmt.Sprintf("  discovery: %s — use --peer host:port --infohash <hash> (see 'l' logs)\n",
 			truncate(m.rt.DiscoveryErr.Error(), 72))))
@@ -441,13 +451,14 @@ func (m tuiModel) render() string {
 	if m.mode == modeHelp {
 		b.WriteString(tuiTitle.Render("KEYS"))
 		b.WriteByte('\n')
-		b.WriteString("  a add seed   f fetch hash   enter download selected   d drop session\n")
-		b.WriteString("  c connect peer   up/down move   tab switch pane   l logs   ? close help   q quit\n\n")
+		b.WriteString("  a add seed   f fetch hash   b load blueprint   enter download selected\n")
+		b.WriteString("  d drop session   c connect peer   up/down move   tab switch pane\n")
+		b.WriteString("  l logs   ? close help   q quit\n\n")
 	} else if m.mode != modeNormal {
 		b.WriteString(m.input.View() + "\n\n")
 	}
 
-	b.WriteString(tuiMuted.Render("a seed | f fetch | enter download | d drop | c connect | tab pane | l logs | ? help | q quit"))
+	b.WriteString(tuiMuted.Render("a seed | f fetch | b blueprint | enter download | d drop | c connect | tab pane | l logs | ? help | q quit"))
 	b.WriteByte('\n')
 	b.WriteString(m.status + "\n")
 	return b.String()

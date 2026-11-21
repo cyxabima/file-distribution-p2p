@@ -149,7 +149,13 @@ func LoadBlueprint(dir, infoHash string) (*Blueprint, error) {
 	if err != nil {
 		return nil, err
 	}
+	return LoadBlueprintFile(path)
+}
 
+// LoadBlueprintFile reads a blueprint from an explicit local path. Unlike
+// LoadBlueprint, the file name does not have to be an info hash, so a copied
+// or renamed .json manifest can be used directly.
+func LoadBlueprintFile(path string) (*Blueprint, error) {
 	payload, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
