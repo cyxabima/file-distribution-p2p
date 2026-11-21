@@ -202,6 +202,14 @@ func (app *FileShareApp) handleBlueprint(peer p2p.Peer, hash string, rawJSON []b
 		return fmt.Errorf("blueprint hash mismatch: got %s, want %s", b.InfoHash, hash)
 	}
 
+	// The seeder can push this blueprint on connect at the same moment our
+	// explicit request is answered. We already have the file; just refresh
+	// the peer's view of our bits instead of treating the duplicate as an
+	// error (or replacing a live session).
+	if existing := app.session(hash); existing != nil {
+		return app.sendBitfield(peer, existing)
+	}
+
 	addr := peer.RemoteAddr()
 	if addr == nil {
 		return fmt.Errorf("blueprint from a peer with no address")

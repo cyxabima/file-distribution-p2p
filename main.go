@@ -21,17 +21,21 @@ const (
 	retryCooldown  = 10 * time.Second
 )
 
-// addrList lets --peer be passed more than once.
-type addrList []string
+// stringList lets a flag be passed more than once. It is used for --peer,
+// --seed and --infohash.
+type stringList []string
 
-func (a *addrList) String() string { return strings.Join(*a, ",") }
+func (s *stringList) String() string { return strings.Join(*s, ",") }
 
-func (a *addrList) Set(v string) error {
+func (s *stringList) Set(v string) error {
 	if v = strings.TrimSpace(v); v != "" {
-		*a = append(*a, v)
+		*s = append(*s, v)
 	}
 	return nil
 }
+
+// addrList keeps the existing name used by the CLI tests.
+type addrList = stringList
 
 // dialTracker stops us from dialing the same address repeatedly while a
 // previous attempt is still in progress or just failed.
@@ -82,22 +86,21 @@ func (t *dialTracker) markConnected(addr string) {
 }
 
 func main() {
-	seedPath := flag.String("seed", "", "path to an existing file to seed (repeatable via app API)")
-	fetch := flag.Bool("fetch", false, "download files from peers")
-	wantHash := flag.String("infohash", "", "only fetch this info hash (default: all discovered files)")
+	var seedPaths stringList
+	fetch := flag.Bool("fetch", false, "download files from peers (can be combined with --seed)")
+	var wantHashes stringList
 	listen := flag.String("listen", defaultListenAddr, "TCP listen address (host:port)")
 	storage := flag.String("storage", defaultStorageDir, "directory for blueprints and downloads")
 	chunkSize := flag.Uint("chunk-size", defaultChunkSize, "chunk size in bytes")
 	useDiscovery := flag.Bool("discovery", true, "enable UDP LAN discovery")
 	var peers addrList
 	flag.Var(&peers, "peer", "peer address host:port (repeatable)")
+	flag.Var(&seedPaths, "seed", "path to an existing file to seed (repeatable)")
+	flag.Var(&wantHashes, "infohash", "only fetch these info hashes (repeatable; default: all discovered)")
 	flag.Parse()
 
-	if *seedPath == "" && !*fetch {
+	if len(seedPaths) == 0 && !*fetch {
 		log.Fatal("choose --seed <file> or --fetch")
-	}
-	if *seedPath != "" && *fetch {
-		log.Fatal("--seed and --fetch are mutually exclusive")
 	}
 	if *chunkSize == 0 || *chunkSize > uint(MaxChunkSize) {
 		log.Fatalf("chunk size must be between 1 and %d bytes", MaxChunkSize)
@@ -113,18 +116,31 @@ func main() {
 	}
 	app.SetLogger(logger)
 
-	if *seedPath != "" {
-		b, err := app.LoadSeedFile(*seedPath, uint32(*chunkSize))
+	for _, path := range seedPaths {
+		b, err := app.LoadSeedFile(path, uint32(*chunkSize))
 		if err != nil {
 			log.Fatal(err)
 		}
 		log.Printf("seeding %s (%d bytes, %d chunks), info hash %s",
 			b.FileName, b.FileSize, len(b.Hashes), b.InfoHash)
-	} else {
+	}
+	if *fetch {
 		log.Printf("fetching; waiting for blueprints from peers")
 	}
 
 	app.Start()
+
+	// An explicit --infohash is requested up front so it also works with
+	// --discovery=false: a seeder ignores unsolicited blueprints, but an
+	// explicit Fetch is always honoured on connect.
+	filter := make(map[string]bool)
+	for _, h := range wantHashes {
+		h = strings.ToLower(strings.TrimSpace(h))
+		filter[h] = true
+		if err := app.Fetch(h); err != nil {
+			log.Fatalf("invalid --infohash %q: %v", h, err)
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -152,7 +168,7 @@ func main() {
 	}
 
 	if *fetch && discovery != nil {
-		go fetchLoop(ctx, app, discovery, strings.ToLower(strings.TrimSpace(*wantHash)))
+		go fetchLoop(ctx, app, discovery, filter)
 	}
 	go logAppEvents(ctx, app)
 
@@ -238,7 +254,7 @@ func refreshStubs(ctx context.Context, app *FileShareApp, d *UDPDiscovery) {
 // fetchLoop turns discovered file stubs into explicit Fetch requests. The app
 // also pushes blueprints on connect, so this mainly helps when a leecher joins
 // a peer it did not connect to directly.
-func fetchLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, filter string) {
+func fetchLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, filter map[string]bool) {
 	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
@@ -250,7 +266,7 @@ func fetchLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, filter s
 				if cluster.InfoHash == "" || len(cluster.Peers) == 0 {
 					continue
 				}
-				if filter != "" && !strings.EqualFold(cluster.InfoHash, filter) {
+				if len(filter) > 0 && !filter[strings.ToLower(cluster.InfoHash)] {
 					continue
 				}
 				if seen[cluster.InfoHash] {
