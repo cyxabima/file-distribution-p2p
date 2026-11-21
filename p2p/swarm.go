@@ -107,6 +107,18 @@ func (sm *SwarmManager) Dial(addr string) error {
 	return sm.Transport.Dial(addr)
 }
 
+// Peers returns a snapshot of the currently connected peers.
+func (sm *SwarmManager) Peers() []Peer {
+	sm.peerLock.RLock()
+	defer sm.peerLock.RUnlock()
+
+	out := make([]Peer, 0, len(sm.peers))
+	for _, peer := range sm.peers {
+		out = append(out, peer)
+	}
+	return out
+}
+
 func (sm *SwarmManager) GetPeer(addr net.Addr) (Peer, bool) {
 	sm.peerLock.RLock()
 	defer sm.peerLock.RUnlock()

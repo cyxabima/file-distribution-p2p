@@ -25,6 +25,13 @@ func NewApplicationState(totalChunks uint32) *ApplicationState {
 	}
 }
 
+// PeerCount is the number of peers whose bitfields we track for this session.
+func (s *ApplicationState) PeerCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.peerBitfields)
+}
+
 func (s *ApplicationState) SetPeerBitfields(addr net.Addr, bitfield *Bitfield) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

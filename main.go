@@ -82,8 +82,9 @@ func (t *dialTracker) markConnected(addr string) {
 }
 
 func main() {
-	seedPath := flag.String("seed", "", "path to an existing file to seed")
-	fetch := flag.Bool("fetch", false, "download a file from peers")
+	seedPath := flag.String("seed", "", "path to an existing file to seed (repeatable via app API)")
+	fetch := flag.Bool("fetch", false, "download files from peers")
+	wantHash := flag.String("infohash", "", "only fetch this info hash (default: all discovered files)")
 	listen := flag.String("listen", defaultListenAddr, "TCP listen address (host:port)")
 	storage := flag.String("storage", defaultStorageDir, "directory for blueprints and downloads")
 	chunkSize := flag.Uint("chunk-size", defaultChunkSize, "chunk size in bytes")
@@ -120,7 +121,7 @@ func main() {
 		log.Printf("seeding %s (%d bytes, %d chunks), info hash %s",
 			b.FileName, b.FileSize, len(b.Hashes), b.InfoHash)
 	} else {
-		log.Printf("fetching; waiting for a blueprint from a peer")
+		log.Printf("fetching; waiting for blueprints from peers")
 	}
 
 	app.Start()
@@ -138,12 +139,7 @@ func main() {
 		announceAddr := dialableAddr(*listen, nil)
 		discovery = NewUDPDiscovery(announceAddr, 3*time.Second)
 		discovery.SetLogger(logger)
-
-		if *seedPath != "" {
-			if b := app.session().blueprint; b != nil {
-				discovery.SetFiles([]FileStub{b.Stub()})
-			}
-		}
+		discovery.SetFiles(app.Stubs())
 
 		if err := discovery.Start(); err != nil {
 			log.Printf("UDP discovery unavailable: %v (use --peer to connect manually)", err)
@@ -151,12 +147,14 @@ func main() {
 		} else {
 			log.Printf("discovery listening on %s, announcing %s", MulticastGroup, announceAddr)
 			go discoverLoop(ctx, app, discovery, tracker, announceAddr)
+			go refreshStubs(ctx, app, discovery)
 		}
 	}
 
-	if *fetch {
-		go waitForDownload(ctx, app, discovery)
+	if *fetch && discovery != nil {
+		go fetchLoop(ctx, app, discovery, strings.ToLower(strings.TrimSpace(*wantHash)))
 	}
+	go logAppEvents(ctx, app)
 
 	<-ctx.Done()
 	log.Println("shutting down")
@@ -172,8 +170,8 @@ func main() {
 }
 
 // connectLoop keeps trying one manually supplied peer until it connects or
-// the process is interrupted. A failed first attempt (seeder not up yet) is
-// normal, so retrying is friendlier than making the user restart us.
+// the process is interrupted. A failed first attempt is normal, so retrying is
+// friendlier than making the user restart us.
 func connectLoop(ctx context.Context, app *FileShareApp, tracker *dialTracker, addr string) {
 	for {
 		if tracker.tryManual(addr) {
@@ -221,45 +219,74 @@ func discoverLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, track
 	}
 }
 
-// waitForDownload reports completion and turns this leecher into a seeder:
-// it already has every chunk, so announcing the stub lets other peers fetch
-// from us too. The download itself is handled by the request engine and
-// handlePiece; this function only watches progress.
-func waitForDownload(ctx context.Context, app *FileShareApp, discovery *UDPDiscovery) {
-	ticker := time.NewTicker(500 * time.Millisecond)
+// refreshStubs keeps the announced file list in sync with the app's sessions
+// as files are added or downloads finish.
+func refreshStubs(ctx context.Context, app *FileShareApp, d *UDPDiscovery) {
+	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
-			sess := app.session()
-			if sess.state == nil || sess.verifier == nil || sess.blueprint == nil {
-				continue
-			}
+			d.SetFiles(app.Stubs())
+		case <-ctx.Done():
+			return
+		}
+	}
+}
 
-			total := uint32(len(sess.verifier.expectedHashes))
-			if total == 0 {
-				continue
-			}
+// fetchLoop turns discovered file stubs into explicit Fetch requests. The app
+// also pushes blueprints on connect, so this mainly helps when a leecher joins
+// a peer it did not connect to directly.
+func fetchLoop(ctx context.Context, app *FileShareApp, d *UDPDiscovery, filter string) {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
 
-			complete := true
-			for i := uint32(0); i < total; i++ {
-				if !sess.state.MyBitfield.Has(i) {
-					complete = false
-					break
+	seen := make(map[string]bool)
+	for {
+		select {
+		case <-ticker.C:
+			for _, cluster := range d.Clusters() {
+				if cluster.InfoHash == "" || len(cluster.Peers) == 0 {
+					continue
+				}
+				if filter != "" && !strings.EqualFold(cluster.InfoHash, filter) {
+					continue
+				}
+				if seen[cluster.InfoHash] {
+					continue
+				}
+				if _, ok := app.Session(cluster.InfoHash); ok {
+					continue
+				}
+				seen[cluster.InfoHash] = true
+				if err := app.Fetch(cluster.InfoHash); err != nil {
+					log.Printf("fetch %s: %v", shortHash(cluster.InfoHash), err)
 				}
 			}
-			if complete {
-				out := filepath.Join(app.storageDir, "downloads", sess.blueprint.FileName)
-				log.Printf("download complete: %s -> %s", sess.blueprint.FileName, out)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
 
-				if discovery != nil {
-					discovery.SetFiles([]FileStub{sess.blueprint.Stub()})
-					log.Printf("now seeding %s to the LAN", sess.blueprint.InfoHash)
-				}
+// logAppEvents is the CLI's progress display. A TUI consumes the same events
+// directly instead.
+func logAppEvents(ctx context.Context, app *FileShareApp) {
+	for {
+		select {
+		case e, ok := <-app.Events():
+			if !ok {
 				return
 			}
-
+			switch e.Type {
+			case DownloadComplete:
+				out := filepath.Join(app.storageDir, "downloads", shortHash(e.InfoHash), e.FileName)
+				log.Printf("download complete: %s -> %s", e.FileName, out)
+				log.Printf("now seeding %s to the LAN", shortHash(e.InfoHash))
+			case Error:
+				log.Printf("error: %v", e.Err)
+			}
 		case <-ctx.Done():
 			return
 		}

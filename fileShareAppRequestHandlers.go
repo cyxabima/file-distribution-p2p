@@ -9,219 +9,185 @@ import (
 	"github.com/cyxabima/minimal-p2p-library-in-go/p2p"
 )
 
-// progress derives UI counters from the current session.
-func (app *FileShareApp) progress(sess fileSession) (done, total uint32) {
-	if sess.verifier == nil {
-		return 0, 0
-	}
-	total = uint32(len(sess.verifier.expectedHashes))
-	if sess.state != nil {
-		done = sess.state.MyBitfield.Count()
-	}
-	return done, total
-}
-
-// handleBitfield processes the initial state dump from a new peer
-func (app *FileShareApp) handleBitfield(peer p2p.Peer, data []byte) error {
-	sess := app.session()
-	if sess.state == nil || sess.verifier == nil {
-		// A peer can send its bitfield before our blueprint arrives. Ignore
-		// it; handleGetBlueprint asks it to send the bitfield again after the
-		// blueprint, and TCP keeps those two messages in order.
-		return nil
+// handleBitfield processes a peer's state dump for one file.
+func (app *FileShareApp) handleBitfield(peer p2p.Peer, hash string, data []byte) error {
+	s := app.session(hash)
+	if s == nil {
+		return nil // we have no session for that file yet
 	}
 
-	// A short or long bitfield would make every later chunk lookup wrong.
-	totalChunks := uint32(len(sess.verifier.expectedHashes))
+	totalChunks := s.totalChunks()
 	want := (totalChunks + 7) / 8
 	if uint32(len(data)) != want {
-		return fmt.Errorf("invalid bitfield length: got %d bytes, want %d", len(data), want)
+		return fmt.Errorf("invalid bitfield length for %s: got %d bytes, want %d", hash, len(data), want)
 	}
 
-	peerBf := &Bitfield{
-		data: append([]byte(nil), data...),
-	}
-	sess.state.SetPeerBitfields(peer.RemoteAddr(), peerBf)
+	peerBf := &Bitfield{data: append([]byte(nil), data...)}
+	s.State.SetPeerBitfields(peer.RemoteAddr(), peerBf)
 
-	if !sess.state.HasSentBitfield(peer.RemoteAddr()) {
-		return app.sendBitfield(peer)
+	if !s.State.HasSentBitfield(peer.RemoteAddr()) {
+		return app.sendBitfield(peer, s)
 	}
-
 	return nil
 }
 
-// handleHave processes the request to update Bitfield after broadcast
-func (app *FileShareApp) handleHave(peer p2p.Peer, data []byte) error {
+// handleHave updates one bit in one file's peer state.
+func (app *FileShareApp) handleHave(peer p2p.Peer, hash string, data []byte) error {
 	if len(data) < 4 {
 		return fmt.Errorf("invalid MsgHave payload")
 	}
-
 	chunkIndex := binary.BigEndian.Uint32(data)
 
-	sess := app.session()
-	if sess.state == nil {
-		return nil // no blueprint yet
+	s := app.session(hash)
+	if s == nil {
+		return nil
 	}
-
-	// Update through the state object: reaching into its mutex from here
-	// bypasses the lock convention and races with the request engine.
-	sess.state.UpdatePeerBitfield(peer.RemoteAddr(), chunkIndex)
-
+	s.State.UpdatePeerBitfield(peer.RemoteAddr(), chunkIndex)
 	return nil
 }
 
-// handleRequest processes the request for actual chunk
-func (app *FileShareApp) handleRequest(peer p2p.Peer, data []byte) error {
+// handleRequest serves one chunk of the requested file.
+func (app *FileShareApp) handleRequest(peer p2p.Peer, hash string, data []byte) error {
 	if len(data) < 4 {
 		return fmt.Errorf("invalid MsgRequest payload")
 	}
 	chunkIndex := binary.BigEndian.Uint32(data)
 
-	sess := app.session()
-	if sess.state == nil || sess.disk == nil {
-		return nil // no blueprint yet
-	}
-
-	if !sess.state.MyBitfield.Has(chunkIndex) {
+	s := app.session(hash)
+	if s == nil || !s.State.MyBitfield.Has(chunkIndex) {
 		return nil
 	}
 
-	chunkData, err := sess.disk.ReadChunk(chunkIndex)
+	chunkData, err := s.Disk.ReadChunk(chunkIndex)
 	if err != nil {
 		return fmt.Errorf("disk read failed: %v", err)
 	}
 
-	// Construct and send MsgPiece 1 byte for type 4 byte for chunkIndex
-	payload := make([]byte, 1+4+len(chunkData))
-	payload[0] = MsgPiece
-	binary.BigEndian.PutUint32(payload[1:5], chunkIndex)
-	copy(payload[5:], chunkData)
+	body := make([]byte, 4+len(chunkData))
+	binary.BigEndian.PutUint32(body, chunkIndex)
+	copy(body[4:], chunkData)
 
+	payload, err := makePayload(MsgPiece, hash, body)
+	if err != nil {
+		return err
+	}
 	if err := peer.Send(payload); err != nil {
 		return err
 	}
 
-	infoHash, fileName := fileInfo(sess)
 	app.emit(Event{
 		Type:       PieceServed,
-		InfoHash:   infoHash,
-		FileName:   fileName,
+		InfoHash:   hash,
+		FileName:   s.FileName,
 		PeerAddr:   peerAddrString(peer),
 		ChunkIndex: chunkIndex,
 	})
 	return nil
 }
 
-// handlePiece processes the actual file data sent by a peer
-func (app *FileShareApp) handlePiece(peer p2p.Peer, data []byte) error {
+// handlePiece verifies and stores one chunk of the addressed file.
+func (app *FileShareApp) handlePiece(peer p2p.Peer, hash string, data []byte) error {
 	if len(data) < 4 {
 		return fmt.Errorf("invalid MsgPiece payload")
 	}
-
 	chunkIndex := binary.BigEndian.Uint32(data[:4])
 	rawData := data[4:]
 
-	sess := app.session()
-	if sess.state == nil || sess.verifier == nil || sess.disk == nil {
-		return nil // no blueprint yet
+	s := app.session(hash)
+	if s == nil {
+		return nil
 	}
 
-	if !sess.verifier.Verify(chunkIndex, rawData) {
-		sess.state.ClearInFlight(chunkIndex)
-		peer.Close() // disconnect the bad actor
-		return fmt.Errorf("chunk %d failed SHA-256 verification", chunkIndex)
+	if !s.Verifier.Verify(chunkIndex, rawData) {
+		s.State.ClearInFlight(chunkIndex)
+		_ = peer.Close() // disconnect the bad actor
+		return fmt.Errorf("chunk %d of %s failed SHA-256 verification", chunkIndex, hash)
 	}
 
-	if err := sess.disk.WriteChunk(chunkIndex, rawData); err != nil {
-		sess.state.ClearInFlight(chunkIndex)
+	if err := s.Disk.WriteChunk(chunkIndex, rawData); err != nil {
+		s.State.ClearInFlight(chunkIndex)
 		return fmt.Errorf("disk write failed: %v", err)
 	}
 
-	sess.state.MyBitfield.Set(chunkIndex)
-	sess.state.ClearInFlight(chunkIndex)
+	s.State.MyBitfield.Set(chunkIndex)
+	s.State.ClearInFlight(chunkIndex)
 
-	done, total := app.progress(sess)
-	infoHash, fileName := fileInfo(sess)
+	done, total := s.progress()
 	app.emit(Event{
 		Type:        ChunkDownloaded,
-		InfoHash:    infoHash,
-		FileName:    fileName,
+		InfoHash:    hash,
+		FileName:    s.FileName,
 		PeerAddr:    peerAddrString(peer),
 		ChunkIndex:  chunkIndex,
 		ChunksDone:  done,
 		ChunksTotal: total,
 	})
 
-	// Fire completion once per session, not on every duplicate piece.
+	// Completion is one-shot per session, not per duplicate piece.
 	app.mu.Lock()
-	complete := total > 0 && done >= total && !app.downloadDone
+	complete := total > 0 && done >= total && !s.Complete
 	if complete {
-		app.downloadDone = true
+		s.Complete = true
 	}
 	app.mu.Unlock()
 	if complete {
 		app.emit(Event{
 			Type:        DownloadComplete,
-			InfoHash:    infoHash,
-			FileName:    fileName,
+			InfoHash:    hash,
+			FileName:    s.FileName,
 			ChunksDone:  done,
 			ChunksTotal: total,
 		})
 	}
 
-	// Most Import broadcast to eveyone that i have now this chuck
-	havePayload := make([]byte, 5)
-	havePayload[0] = MsgHave
-	binary.BigEndian.PutUint32(havePayload[1:], chunkIndex)
-	app.swarm.Broadcast(havePayload)
-
+	payload, err := makePayload(MsgHave, hash, indexBody(chunkIndex))
+	if err != nil {
+		return err
+	}
+	app.swarm.Broadcast(payload)
 	return nil
 }
 
-// RequestBlueprint asks a peer for the full chunk-hash list.
+// RequestBlueprint asks one peer for a specific file's chunk-hash list.
 //
 // It must only SEND. peer.Receive() would make us a second reader on the same
 // socket as the transport read loop, and the two readers would split frames.
-// The reply arrives as an ordinary MsgBlueprint on onMessage.
-func (app *FileShareApp) RequestBlueprint(peer p2p.Peer) error {
-	app.mu.Lock()
-	app.pendingBlueprint[peer.RemoteAddr()] = time.Now()
-	app.mu.Unlock()
-
-	return peer.Send([]byte{MsgGetBlueprint})
-}
-
-// handleGetBlueprint replies to a blueprint request with our own blueprint.
-func (app *FileShareApp) handleGetBlueprint(peer p2p.Peer) error {
-	sess := app.session()
-	if sess.blueprint == nil {
-		return nil // we are also a leecher; nothing to share yet
-	}
-
-	encoded, err := json.Marshal(sess.blueprint)
-	if err != nil {
-		return fmt.Errorf("encode blueprint: %w", err)
-	}
-	if len(encoded)+1 > int(p2p.DefaultMaxMessageSize) {
-		return fmt.Errorf("blueprint too large to send: %d bytes", len(encoded))
-	}
-
-	payload := make([]byte, 1+len(encoded))
-	payload[0] = MsgBlueprint
-	copy(payload[1:], encoded)
-	if err := peer.Send(payload); err != nil {
+func (app *FileShareApp) RequestBlueprint(peer p2p.Peer, hash string) error {
+	if _, err := decodeInfoHash(hash); err != nil {
 		return err
 	}
+	if peer == nil || peer.RemoteAddr() == nil {
+		return fmt.Errorf("no peer to request blueprint from")
+	}
 
-	// The requester also needs to know which chunks we hold. TCP preserves
-	// the order of these two frames, so it will read the blueprint first.
-	return app.sendBitfield(peer)
+	key := blueprintRequestKey{Addr: peer.RemoteAddr().String(), Hash: hash}
+	app.mu.Lock()
+	if requestedAt, ok := app.pendingBlueprint[key]; ok && time.Since(requestedAt) <= blueprintRequestTTL {
+		app.mu.Unlock()
+		return nil
+	}
+	app.pendingBlueprint[key] = time.Now()
+	app.mu.Unlock()
+
+	payload, err := makePayload(MsgGetBlueprint, hash, nil)
+	if err != nil {
+		return err
+	}
+	return peer.Send(payload)
 }
 
-// handleBlueprint validates a received blueprint and sets up the leecher side
-// of the session: output file, verifier, and an empty bitfield.
-func (app *FileShareApp) handleBlueprint(peer p2p.Peer, rawJSON []byte) error {
-	if len(rawJSON) == 0 || len(rawJSON)+1 > int(p2p.DefaultMaxMessageSize) {
+// handleGetBlueprint replies with the blueprint of the requested file only.
+func (app *FileShareApp) handleGetBlueprint(peer p2p.Peer, hash string) error {
+	s := app.session(hash)
+	if s == nil || !app.canServe(s) {
+		return nil // we cannot serve a file we do not fully have
+	}
+	return app.sendBlueprint(peer, s)
+}
+
+// handleBlueprint installs a leecher session from a peer's blueprint.
+func (app *FileShareApp) handleBlueprint(peer p2p.Peer, hash string, rawJSON []byte) error {
+	if len(rawJSON) == 0 || len(rawJSON)+wireHeaderLen > int(p2p.DefaultMaxMessageSize) {
 		return fmt.Errorf("invalid MsgBlueprint payload size: %d", len(rawJSON))
 	}
 
@@ -232,16 +198,18 @@ func (app *FileShareApp) handleBlueprint(peer p2p.Peer, rawJSON []byte) error {
 	if err := ValidateBlueprint(&b); err != nil {
 		return err
 	}
+	if b.InfoHash != hash {
+		return fmt.Errorf("blueprint hash mismatch: got %s, want %s", b.InfoHash, hash)
+	}
 
 	addr := peer.RemoteAddr()
-	app.mu.Lock()
-	requestedAt, asked := app.pendingBlueprint[addr]
-	delete(app.pendingBlueprint, addr)
-	app.mu.Unlock()
-
-	if !asked || time.Since(requestedAt) > blueprintRequestTTL {
-		return fmt.Errorf("unexpected blueprint from %s", addr)
+	if addr == nil {
+		return fmt.Errorf("blueprint from a peer with no address")
 	}
+	if !app.pendingRequest(blueprintRequestKey{Addr: addr.String(), Hash: hash}) {
+		return fmt.Errorf("unexpected blueprint for %s from %s", hash, addr)
+	}
+
 	path, err := app.downloadPath(&b)
 	if err != nil {
 		return err
@@ -254,38 +222,42 @@ func (app *FileShareApp) handleBlueprint(peer p2p.Peer, rawJSON []byte) error {
 		_ = disk.Close()
 		return err
 	}
-	installed, err := app.setBlueprint(&b, disk, false, true, addr.String())
+	s, err := app.installSession(&b, disk, false, addr.String())
 	if err != nil {
 		_ = disk.Close()
 		return err
 	}
-	if !installed {
-		// Another peer's blueprint won the race; v1 handles one file only.
-		_ = disk.Close()
-		return nil
-	}
 
 	app.logf("file share app: loaded blueprint %s (%s, %d bytes, %d chunks) from %s",
 		b.InfoHash, b.FileName, b.FileSize, len(b.Hashes), addr)
-
-	return app.sendBitfield(peer)
+	return app.sendBitfield(peer, s)
 }
 
-func (app *FileShareApp) sendBitfield(peer p2p.Peer) error {
-	sess := app.session()
+func (app *FileShareApp) sendBitfield(peer p2p.Peer, s *FileSession) error {
+	bfBytes := s.State.MyBitfield.Bytes()
+	payload, err := makePayload(MsgBitfield, s.InfoHash, bfBytes)
+	if err != nil {
+		return err
+	}
+	s.State.MarkBitfieldSent(peer.RemoteAddr())
+	return peer.Send(payload)
+}
 
-	// GURAD if we havenot loaded a .p2p blueprint yet so we have no bitfield to sen
-	if sess.state == nil {
-		return nil
+func (app *FileShareApp) sendBlueprint(peer p2p.Peer, s *FileSession) error {
+	encoded, err := json.Marshal(s.Blueprint)
+	if err != nil {
+		return fmt.Errorf("encode blueprint: %w", err)
+	}
+	if len(encoded)+wireHeaderLen > int(p2p.DefaultMaxMessageSize) {
+		return fmt.Errorf("blueprint too large to send: %d bytes", len(encoded))
 	}
 
-	bfBytes := sess.state.MyBitfield.Bytes()
-
-	payload := make([]byte, 1+len(bfBytes))
-	payload[0] = MsgBitfield
-	copy(payload[1:], bfBytes)
-
-	sess.state.MarkBitfieldSent(peer.RemoteAddr())
-
-	return peer.Send(payload)
+	payload, err := makePayload(MsgBlueprint, s.InfoHash, encoded)
+	if err != nil {
+		return err
+	}
+	if err := peer.Send(payload); err != nil {
+		return err
+	}
+	return app.sendBitfield(peer, s)
 }

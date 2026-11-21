@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
@@ -23,14 +22,13 @@ type FileShareApp struct {
 	listenAddr string
 	storageDir string
 	swarm      *p2p.SwarmManager
-	state      *ApplicationState
-	disk       *DiskManger
-	verifier   *DataVerifier
-	blueprint  *Blueprint
 
-	// pendingBlueprint remembers who we asked for a blueprint, so a random
-	// peer cannot push one on us. The TTL stops the map growing forever.
-	pendingBlueprint map[net.Addr]time.Time
+	// One session per file, keyed by its info hash.
+	sessions map[string]*FileSession
+	// wants are hashes we asked for but have not received yet.
+	wants map[string]bool
+	// pendingBlueprint stops a random peer pushing us an unrequested blueprint.
+	pendingBlueprint map[blueprintRequestKey]time.Time
 
 	// logger is injectable so a TUI can keep diagnostics off the terminal.
 	logger   Logger
@@ -48,32 +46,7 @@ type FileShareApp struct {
 	eventsDone bool
 	eventsOnce sync.Once
 
-	// downloadDone guards the one-shot DownloadComplete event per session.
-	downloadDone bool
-
 	mu sync.RWMutex
-}
-
-// fileSession is a consistent snapshot of the fields that change when a
-// blueprint is loaded. Handlers use it so a late blueprint cannot race with
-// messages that are already arriving from other peers.
-type fileSession struct {
-	state     *ApplicationState
-	disk      *DiskManger
-	verifier  *DataVerifier
-	blueprint *Blueprint
-}
-
-func (app *FileShareApp) session() fileSession {
-	app.mu.RLock()
-	defer app.mu.RUnlock()
-
-	return fileSession{
-		state:     app.state,
-		disk:      app.disk,
-		verifier:  app.verifier,
-		blueprint: app.blueprint,
-	}
 }
 
 func NewFileShareApp(listenAddr, storageDir string) (*FileShareApp, error) {
@@ -84,13 +57,16 @@ func NewFileShareApp(listenAddr, storageDir string) (*FileShareApp, error) {
 	app := FileShareApp{
 		listenAddr:       listenAddr,
 		storageDir:       storageDir,
-		pendingBlueprint: make(map[net.Addr]time.Time),
+		sessions:         make(map[string]*FileSession),
+		wants:            make(map[string]bool),
+		pendingBlueprint: make(map[blueprintRequestKey]time.Time),
 		logger:           loggerOr(nil),
 		stopCh:           make(chan struct{}),
 		events:           make(chan Event, eventBufferSize),
 	}
 
-	// Encoder/Decoder are left unset on purpose as our p2p lib has the built-in length-prefixed
+	// Encoder/Decoder are left unset on purpose: the p2p library supplies the
+	// built-in length-prefixed codec.
 	transport, err := p2p.NewTCPTransport(p2p.TCPTransportOpts{
 		ListenAddr:    listenAddr,
 		HandshakeFunc: ProtocolHandshake,
@@ -101,7 +77,7 @@ func NewFileShareApp(listenAddr, storageDir string) (*FileShareApp, error) {
 
 	swarm, err := p2p.NewSwarmManager(p2p.SwarmManagerOpts{
 		Transport:        transport,
-		OnMessage:        app.onMessage, // for wiring incoming network
+		OnMessage:        app.onMessage,
 		OnPeerConnect:    app.OnPeerConnect,
 		OnPeerDisconnect: app.OnPeerDisconnect,
 	})
@@ -114,8 +90,7 @@ func NewFileShareApp(listenAddr, storageDir string) (*FileShareApp, error) {
 }
 
 // SetLogger redirects diagnostics from the app, swarm and transport. Passing
-// nil restores the default stderr logger. Call it before Start for CLI use; it
-// is also safe afterwards because every logger read is locked.
+// nil restores the default stderr logger. It is safe to call after Start.
 func (app *FileShareApp) SetLogger(l Logger) {
 	l = loggerOr(l)
 
@@ -176,10 +151,9 @@ func (app *FileShareApp) Wait() {
 	app.closeEvents()
 }
 
-// LoadSeedFile hashes an existing file, saves its blueprint, and makes this
-// app a seeder for it. The source file is opened read-only: os.Create would
-// truncate the very file we are sharing.
-func (app *FileShareApp) LoadSeedFile(path string, chunkSize uint32) (*Blueprint, error) {
+// AddSeed hashes a file and starts sharing it. The source file is opened
+// read-only: os.Create would truncate the very file we are sharing.
+func (app *FileShareApp) AddSeed(path string, chunkSize uint32) (*FileSession, error) {
 	b, err := BuildBlueprint(path, chunkSize)
 	if err != nil {
 		return nil, err
@@ -193,71 +167,37 @@ func (app *FileShareApp) LoadSeedFile(path string, chunkSize uint32) (*Blueprint
 		_ = disk.Close()
 		return nil, err
 	}
-	if _, err := app.setBlueprint(b, disk, true, false, ""); err != nil {
+	s, err := app.installSession(b, disk, true, "")
+	if err != nil {
 		_ = disk.Close()
 		return nil, err
 	}
-
-	return b, nil
+	return s, nil
 }
 
-// downloadPath keeps a peer-supplied file name inside storageDir/downloads.
+// LoadSeedFile is the CLI-shaped wrapper kept for callers that only need the
+// blueprint.
+func (app *FileShareApp) LoadSeedFile(path string, chunkSize uint32) (*Blueprint, error) {
+	s, err := app.AddSeed(path, chunkSize)
+	if err != nil {
+		return nil, err
+	}
+	return s.Blueprint, nil
+}
+
+// downloadPath keeps a peer-supplied file inside its own hash-scoped folder.
+// Two different files with the same name must not overwrite each other.
 func (app *FileShareApp) downloadPath(b *Blueprint) (string, error) {
 	name, err := safeFileName(b.FileName)
 	if err != nil {
 		return "", err
 	}
 
-	dir := filepath.Join(app.storageDir, "downloads")
+	dir := filepath.Join(app.storageDir, "downloads", shortHash(b.InfoHash))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, name), nil
-}
-
-// setBlueprint installs the single-file session. haveAll is true for a seeder
-// (it owns every chunk) and false for a leecher that just got a blueprint.
-// When onlyIfEmpty is set, the whole check-and-install is atomic so two peers
-// answering a blueprint request cannot both install a different file.
-func (app *FileShareApp) setBlueprint(b *Blueprint, disk *DiskManger, haveAll, onlyIfEmpty bool, from string) (bool, error) {
-	if err := ValidateBlueprint(b); err != nil {
-		return false, err
-	}
-
-	totalChunks := uint32((b.FileSize + int64(b.ChunkSize) - 1) / int64(b.ChunkSize))
-	state := NewApplicationState(totalChunks)
-	if haveAll {
-		for i := uint32(0); i < totalChunks; i++ {
-			state.MyBitfield.Set(i)
-		}
-	}
-
-	app.mu.Lock()
-	if onlyIfEmpty && app.blueprint != nil {
-		app.mu.Unlock()
-		return false, nil
-	}
-	old := app.disk
-	app.blueprint = b
-	app.state = state
-	app.verifier = NewDataVerifier(b.Hashes)
-	app.disk = disk
-	app.downloadDone = false
-	app.mu.Unlock()
-
-	// Do not hold app.mu while closing: the disk lock is a different lock.
-	if old != nil {
-		_ = old.Close()
-	}
-
-	app.emit(Event{
-		Type:        BlueprintLoaded,
-		InfoHash:    b.InfoHash,
-		FileName:    b.FileName,
-		PeerAddr:    from,
-		ChunksTotal: totalChunks,
-	})
-	return true, nil
 }
 
 func (app *FileShareApp) Start() {
@@ -273,8 +213,7 @@ func (app *FileShareApp) Start() {
 		}
 	}()
 
-	// Start the background download strategy loop. It waits until a
-	// blueprint is loaded, so it is safe to start before seeding/fetching.
+	// Start the background download strategy loop.
 	go func() {
 		defer app.wg.Done()
 		app.StartRequestEngine()
@@ -292,94 +231,101 @@ func peerAddrString(peer p2p.Peer) string {
 	return ""
 }
 
-// onMessage is called by the SwarmManager whenever a complete message arrives.
+// onMessage parses the V2 header and routes the message to the right session.
 func (app *FileShareApp) onMessage(msg p2p.Message) error {
-	if len(msg.Payload) == 0 {
-		return nil
-	}
-
-	msgID := msg.Payload[0]
-	data := msg.Payload[1:]
-
-	var err error
-	switch msgID {
-	case MsgBitfield:
-		err = app.handleBitfield(msg.Peer, data)
-	case MsgHave:
-		err = app.handleHave(msg.Peer, data)
-	case MsgRequest:
-		err = app.handleRequest(msg.Peer, data)
-	case MsgPiece:
-		err = app.handlePiece(msg.Peer, data)
-	case MsgGetBlueprint:
-		err = app.handleGetBlueprint(msg.Peer)
-	case MsgBlueprint:
-		err = app.handleBlueprint(msg.Peer, data)
-	default:
-		err = fmt.Errorf("unknown message ID: %x", msgID)
-	}
-
+	wm, err := parsePayload(msg.Payload)
 	if err != nil {
-		infoHash, fileName := fileInfo(app.session())
+		app.emit(Event{Type: Error, PeerAddr: peerAddrString(msg.Peer), Err: err})
+		return err
+	}
+
+	var handlerErr error
+	switch wm.Type {
+	case MsgBitfield:
+		handlerErr = app.handleBitfield(msg.Peer, wm.Hash, wm.Body)
+	case MsgHave:
+		handlerErr = app.handleHave(msg.Peer, wm.Hash, wm.Body)
+	case MsgRequest:
+		handlerErr = app.handleRequest(msg.Peer, wm.Hash, wm.Body)
+	case MsgPiece:
+		handlerErr = app.handlePiece(msg.Peer, wm.Hash, wm.Body)
+	case MsgGetBlueprint:
+		handlerErr = app.handleGetBlueprint(msg.Peer, wm.Hash)
+	case MsgBlueprint:
+		handlerErr = app.handleBlueprint(msg.Peer, wm.Hash, wm.Body)
+	default:
+		handlerErr = fmt.Errorf("unknown message ID: %x", wm.Type)
+	}
+
+	if handlerErr != nil {
+		s := app.session(wm.Hash)
+		infoHash, fileName := fileInfo(s)
 		app.emit(Event{
 			Type:     Error,
 			InfoHash: infoHash,
 			FileName: fileName,
 			PeerAddr: peerAddrString(msg.Peer),
-			Err:      err,
+			Err:      handlerErr,
 		})
 	}
-	return err
+	return handlerErr
 }
 
+// OnPeerConnect tells the peer about everything we can serve, then asks for
+// the blueprints of files we want but do not have yet.
 func (app *FileShareApp) OnPeerConnect(peer p2p.Peer) error {
-	sess := app.session()
-	infoHash, fileName := fileInfo(sess)
-	app.emit(Event{
-		Type:     PeerConnected,
-		InfoHash: infoHash,
-		FileName: fileName,
-		PeerAddr: peerAddrString(peer),
-	})
+	app.emit(Event{Type: PeerConnected, PeerAddr: peerAddrString(peer)})
 
-	// A fresh leecher has no bitfield to send yet. Ask this peer for the
-	// blueprint; handleBlueprint will send our bitfield once it arrives.
-	if sess.state == nil {
-		return app.RequestBlueprint(peer)
+	var firstErr error
+	for _, s := range app.allSessions() {
+		var err error
+		if app.canServe(s) {
+			err = app.sendBlueprint(peer, s)
+		} else {
+			err = app.sendBitfield(peer, s)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
 	}
 
-	return app.sendBitfield(peer)
+	for _, hash := range app.wantedHashes() {
+		if app.session(hash) != nil {
+			continue
+		}
+		if err := app.RequestBlueprint(peer, hash); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
-// we need this as swarm manager can not update app state
+// OnPeerDisconnect removes the peer from every session it participated in.
 func (app *FileShareApp) OnPeerDisconnect(addr net.Addr) {
-	sess := app.session()
-	infoHash, fileName := fileInfo(sess)
-	peerAddr := ""
-	if addr != nil {
-		peerAddr = addr.String()
+	if addr == nil {
+		return
 	}
 
-	if sess.state != nil {
-		sess.state.RemovePeer(addr)
+	for _, s := range app.allSessions() {
+		s.State.RemovePeer(addr)
 	}
 
 	app.mu.Lock()
-	delete(app.pendingBlueprint, addr)
+	for k := range app.pendingBlueprint {
+		if k.Addr == addr.String() {
+			delete(app.pendingBlueprint, k)
+		}
+	}
 	app.mu.Unlock()
 
-	app.emit(Event{
-		Type:     PeerDisconnected,
-		InfoHash: infoHash,
-		FileName: fileName,
-		PeerAddr: peerAddr,
-	})
+	app.emit(Event{Type: PeerDisconnected, PeerAddr: addr.String()})
 }
 
 func (app *FileShareApp) StartRequestEngine() {
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 
+	var cursor uint64
 	for {
 		select {
 		case <-app.stopCh:
@@ -387,36 +333,54 @@ func (app *FileShareApp) StartRequestEngine() {
 		case <-ticker.C:
 		}
 
-		sess := app.session()
-		if sess.state == nil || sess.verifier == nil || sess.disk == nil {
-			continue // no blueprint yet: wait for LoadSeedFile or handleBlueprint
-		}
-
-		// Derive this every tick: the blueprint can arrive after Start().
-		totalChunks := uint32(len(sess.verifier.expectedHashes))
-		sess.state.SweepTimeouts(5 * time.Second)
-
-		// scan the applicationState for the rarest chunk
-		chunkIndex, peerAddr, found := sess.state.FindNextRequest(totalChunks)
-
-		if !found {
+		sessions := app.allSessions()
+		if len(sessions) == 0 {
 			continue
 		}
-
-		peer, exists := app.swarm.GetPeer(peerAddr)
-		if !exists {
-			continue
+		for _, s := range sessions {
+			s.State.SweepTimeouts(5 * time.Second)
 		}
 
-		sess.state.MarkInFlight(chunkIndex, peerAddr)
-
-		payload := make([]byte, 5)
-		payload[0] = MsgRequest
-		binary.BigEndian.PutUint32(payload[1:], chunkIndex)
-
-		peer.Send(payload)
+		// One request per tick, round-robin, so adding files does not
+		// multiply the load we put on a peer.
+		for i := range sessions {
+			idx := (cursor + uint64(i)) % uint64(len(sessions))
+			s := sessions[idx]
+			if app.canServe(s) {
+				continue
+			}
+			if app.requestOneChunk(s) {
+				cursor = idx + 1
+				break
+			}
+		}
 	}
 }
 
-// NOTE : Refactoring Requied as we need to handle multiple file sharing as once for that we need each file blueprint hash as well for session or other things ig
-// In V1 we are supporting one file at a time this will help us to keep away from session managmnet now
+func (app *FileShareApp) requestOneChunk(s *FileSession) bool {
+	total := s.totalChunks()
+	if total == 0 {
+		return false
+	}
+
+	index, peerAddr, found := s.State.FindNextRequest(total)
+	if !found || peerAddr == nil {
+		return false
+	}
+	peer, ok := app.swarm.GetPeer(peerAddr)
+	if !ok {
+		return false
+	}
+
+	s.State.MarkInFlight(index, peerAddr)
+	payload, err := makePayload(MsgRequest, s.InfoHash, indexBody(index))
+	if err != nil {
+		s.State.ClearInFlight(index)
+		return false
+	}
+	if err := peer.Send(payload); err != nil {
+		s.State.ClearInFlight(index)
+		return false
+	}
+	return true
+}

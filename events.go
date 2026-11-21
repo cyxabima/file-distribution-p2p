@@ -28,9 +28,9 @@ type Event struct {
 }
 
 // fileInfo fills the file fields shared by most events.
-func fileInfo(sess fileSession) (infoHash, fileName string) {
-	if sess.blueprint == nil {
+func fileInfo(s *FileSession) (infoHash, fileName string) {
+	if s == nil {
 		return "", ""
 	}
-	return sess.blueprint.InfoHash, sess.blueprint.FileName
+	return s.InfoHash, s.FileName
 }

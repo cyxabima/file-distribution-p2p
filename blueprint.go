@@ -12,9 +12,10 @@ import (
 	"github.com/cyxabima/minimal-p2p-library-in-go/p2p"
 )
 
-// MaxChunkSize leaves room in a MsgPiece for the type byte and 4-byte index.
-// It must stay below the transport's frame limit or no chunk can ever be sent.
-const MaxChunkSize = p2p.DefaultMaxMessageSize - 5
+// MaxChunkSize leaves room in a MsgPiece for the type byte, the 32-byte info
+// hash and the 4-byte index. It must stay below the transport's frame limit or
+// no chunk can ever be sent.
+const MaxChunkSize = p2p.DefaultMaxMessageSize - wireHeaderLen - 4
 
 // Blueprint is the full description of one shared file. UDP announcements
 // carry only a FileStub; the chunk hashes travel here, over TCP.
