@@ -429,10 +429,8 @@ func (m *tuiModel) confirm() tea.Cmd {
 			}
 			return statusMsg{text: "requested " + shortHash(hash) + " (" + hash + ")"}
 		case modeConnect:
-			if err := m.rt.App.swarm.Dial(value); err != nil {
-				return statusMsg{err: err}
-			}
-			return statusMsg{text: "connected to " + value}
+			m.rt.AddManualPeer(value)
+			return statusMsg{text: "connecting to " + value + " (will retry)"}
 		}
 		return nil
 	}

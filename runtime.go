@@ -36,6 +36,9 @@ type appRuntime struct {
 	Opts         runtimeOpts
 	Filter       map[string]bool
 
+	mu     sync.Mutex
+	manual map[string]bool
+
 	ctx      context.Context
 	cancel   context.CancelFunc
 	wg       sync.WaitGroup
@@ -72,6 +75,7 @@ func newRuntime(opts runtimeOpts) (*appRuntime, error) {
 		Tracker: newDialTracker(),
 		Opts:    opts,
 		Filter:  make(map[string]bool),
+		manual:  make(map[string]bool),
 		ctx:     ctx,
 		cancel:  cancel,
 	}
@@ -104,7 +108,7 @@ func newRuntime(opts runtimeOpts) (*appRuntime, error) {
 	}
 
 	for _, addr := range opts.ManualPeers {
-		rt.goLoop(func(ctx context.Context) { connectLoop(ctx, app, rt.Tracker, addr, rt.logf) })
+		rt.AddManualPeer(addr)
 	}
 
 	if opts.UseDiscovery {
@@ -136,6 +140,27 @@ func (rt *appRuntime) goLoop(fn func(context.Context)) {
 		defer rt.wg.Done()
 		fn(rt.ctx)
 	}()
+}
+
+// AddManualPeer starts a persistent reconnect loop for a user-supplied peer.
+// It is safe to call multiple times for the same address.
+func (rt *appRuntime) AddManualPeer(addr string) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return
+	}
+
+	rt.mu.Lock()
+	if rt.manual[addr] {
+		rt.mu.Unlock()
+		return
+	}
+	rt.manual[addr] = true
+	rt.mu.Unlock()
+
+	rt.goLoop(func(ctx context.Context) {
+		connectLoop(ctx, rt.App, rt.Tracker, addr, rt.logf)
+	})
 }
 
 func (rt *appRuntime) logf(format string, args ...any) {
