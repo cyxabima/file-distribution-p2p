@@ -4,6 +4,7 @@ import (
 	"context"
 	"flag"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -86,10 +87,25 @@ func (t *dialTracker) markConnected(addr string) {
 }
 
 func (t *dialTracker) clear(addr string) {
+	host, _, err := net.SplitHostPort(addr)
 	t.mu.Lock()
+	defer t.mu.Unlock()
+
 	delete(t.connected, addr)
 	delete(t.lastTry, addr)
-	t.mu.Unlock()
+	if err != nil || host == "" {
+		return
+	}
+	for k := range t.connected {
+		if h, _, e := net.SplitHostPort(k); e == nil && h == host {
+			delete(t.connected, k)
+		}
+	}
+	for k := range t.lastTry {
+		if h, _, e := net.SplitHostPort(k); e == nil && h == host {
+			delete(t.lastTry, k)
+		}
+	}
 }
 
 func main() {
