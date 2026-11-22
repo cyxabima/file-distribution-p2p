@@ -41,17 +41,14 @@ func (e LengthEncoder) Encode(w io.Writer, payload []byte) error {
 		return fmt.Errorf("%w: %d bytes", ErrMessageTooLarge, len(payload))
 	}
 
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(payload)))
+	// Write the whole frame in one call. A partial send followed by an error
+	// is unrecoverable on a TCP stream, so splitting header and body into two
+	// writes risks desynchronizing the peer's decoder.
+	frame := make([]byte, 4+len(payload))
+	binary.BigEndian.PutUint32(frame[:4], uint32(len(payload)))
+	copy(frame[4:], payload)
 
-	if _, err := w.Write(hdr[:]); err != nil {
-		return err
-	}
-	if len(payload) == 0 {
-		return nil
-	}
-
-	_, err := w.Write(payload)
+	_, err := w.Write(frame)
 	return err
 }
 

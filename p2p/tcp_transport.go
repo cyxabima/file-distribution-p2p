@@ -23,6 +23,12 @@ const (
 // ErrCodecPair is returned when only one half of the wire format is supplied.
 var ErrCodecPair = errors.New("p2p: Encoder and Decoder must be supplied together")
 
+const defaultSendQueueSize = 256
+
+// ErrSendQueueFull means the peer's outbound queue could not keep up. The
+// connection is closed by the sender so a slow consumer cannot stall the swarm.
+var ErrSendQueueFull = errors.New("p2p: send queue full")
+
 // TCPPeer represents the remote node over an established TCP connection.
 type TCPPeer struct {
 	conn net.Conn
@@ -32,44 +38,113 @@ type TCPPeer struct {
 	encoder Encoder
 	decoder Decoder
 
-	// writeMu prevents interleaved frames if two goroutines Send at once.
-	writeMu      sync.Mutex
 	writeTimeout time.Duration
+
+	sendCh    chan []byte
+	done      chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+
+	errMu sync.Mutex
+	err   error
 }
 
 func NewTCPPeer(conn net.Conn, outbound bool, encoder Encoder, decoder Decoder, writeTimeout time.Duration) *TCPPeer {
-	return &TCPPeer{
+	p := &TCPPeer{
 		conn:         conn,
 		outbound:     outbound,
 		encoder:      encoder,
 		decoder:      decoder,
 		writeTimeout: writeTimeout,
+		sendCh:       make(chan []byte, defaultSendQueueSize),
+		done:         make(chan struct{}),
 	}
+	p.wg.Add(1)
+	go p.writeLoop()
+	return p
 }
 
 func (p *TCPPeer) Close() error {
-	return p.conn.Close()
+	var err error
+	p.closeOnce.Do(func() {
+		p.errMu.Lock()
+		if p.err == nil {
+			p.err = net.ErrClosed
+		}
+		p.errMu.Unlock()
+		close(p.done)
+		err = p.conn.Close()
+	})
+	p.wg.Wait()
+	return err
 }
 
 func (p *TCPPeer) RemoteAddr() net.Addr {
 	return p.conn.RemoteAddr()
 }
 
-// Send writes one whole payload. A nil payload is a keep-alive frame.
-//
-// If Send returns an error the stream may be mid-frame, so the peer must be
-// closed rather than reused.
-func (p *TCPPeer) Send(payload []byte) error {
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
+func (p *TCPPeer) sendErr() error {
+	p.errMu.Lock()
+	defer p.errMu.Unlock()
+	return p.err
+}
 
-	if p.writeTimeout > 0 {
-		if err := p.conn.SetWriteDeadline(time.Now().Add(p.writeTimeout)); err != nil {
-			return err
+func (p *TCPPeer) fail(err error) {
+	p.closeOnce.Do(func() {
+		p.errMu.Lock()
+		p.err = err
+		p.errMu.Unlock()
+		close(p.done)
+		_ = p.conn.Close()
+	})
+}
+
+// Send enqueues one whole payload for the peer's writer goroutine. A nil
+// payload is a keep-alive frame.
+//
+// Send never blocks on the socket. If the peer is closed or its outbound queue
+// is full, the connection is dropped and an error is returned.
+func (p *TCPPeer) Send(payload []byte) error {
+	if err := p.sendErr(); err != nil {
+		if errors.Is(err, net.ErrClosed) {
+			return net.ErrClosed
 		}
+		return err
 	}
 
-	return p.encoder.Encode(p.conn, payload)
+	select {
+	case p.sendCh <- payload:
+		return nil
+	case <-p.done:
+		if err := p.sendErr(); err != nil {
+			return err
+		}
+		return net.ErrClosed
+	default:
+		p.fail(ErrSendQueueFull)
+		return ErrSendQueueFull
+	}
+}
+
+func (p *TCPPeer) writeLoop() {
+	defer p.wg.Done()
+	for {
+		select {
+		case payload := <-p.sendCh:
+			if p.writeTimeout > 0 {
+				if err := p.conn.SetWriteDeadline(time.Now().Add(p.writeTimeout)); err != nil {
+					p.fail(err)
+					return
+				}
+			}
+			if err := p.encoder.Encode(p.conn, payload); err != nil {
+				p.fail(err)
+				return
+			}
+		case <-p.done:
+			return
+		}
+	}
 }
 
 func (p *TCPPeer) Receive() ([]byte, error) {
@@ -385,20 +460,31 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 	// accepted is only true once the application has seen the peer, so a
 	// failed handshake or a rejected OnPeer never produces a disconnect event.
 	accepted := false
+	var peer *TCPPeer
 
 	defer func() {
-		conn.Close()
+		if peer != nil {
+			_ = peer.Close()
+		} else {
+			_ = conn.Close()
+		}
 		t.untrackConn(conn)
 
 		if accepted {
 			call(t.logf, "OnPeerDisconnect", func() { onDisconnect(remoteAddr) })
 		}
 
+		logErr := err
+		if peer != nil {
+			if serr := peer.sendErr(); serr != nil && !errors.Is(serr, net.ErrClosed) {
+				logErr = serr
+			}
+		}
 		switch {
-		case errors.Is(err, io.EOF), errors.Is(err, net.ErrClosed):
+		case errors.Is(logErr, io.EOF), errors.Is(logErr, net.ErrClosed):
 			// Do nothing clean shutdown
-		case err != nil:
-			t.logf("p2p: connection %s closed: %v", remoteAddr, err)
+		case logErr != nil:
+			t.logf("p2p: connection %s closed: %v", remoteAddr, logErr)
 		}
 	}()
 
@@ -406,7 +492,7 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 		return
 	}
 
-	peer := NewTCPPeer(conn, outbound, t.Encoder, t.Decoder, t.WriteTimeout)
+	peer = NewTCPPeer(conn, outbound, t.Encoder, t.Decoder, t.WriteTimeout)
 
 	if err = t.HandshakeFunc(peer); err != nil {
 		return

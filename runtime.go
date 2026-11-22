@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"net"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -74,6 +75,11 @@ func newRuntime(opts runtimeOpts) (*appRuntime, error) {
 		ctx:     ctx,
 		cancel:  cancel,
 	}
+	app.SetDisconnectHook(func(addr net.Addr) {
+		if addr != nil {
+			rt.Tracker.clear(addr.String())
+		}
+	})
 
 	// Local blueprints install leecher sessions without waiting for a peer to
 	// push the manifest. They stay useful with --discovery=false too.

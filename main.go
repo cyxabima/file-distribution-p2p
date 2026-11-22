@@ -85,6 +85,13 @@ func (t *dialTracker) markConnected(addr string) {
 	t.mu.Unlock()
 }
 
+func (t *dialTracker) clear(addr string) {
+	t.mu.Lock()
+	delete(t.connected, addr)
+	delete(t.lastTry, addr)
+	t.mu.Unlock()
+}
+
 func main() {
 	var seedPaths stringList
 	fetch := flag.Bool("fetch", false, "download files from peers (can be combined with --seed)")
@@ -170,7 +177,6 @@ func connectLoop(ctx context.Context, app *FileShareApp, tracker *dialTracker, a
 			} else {
 				tracker.markConnected(addr)
 				logf("connected to peer %s", addr)
-				return
 			}
 		}
 

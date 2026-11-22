@@ -141,11 +141,9 @@ func (sm *SwarmManager) Broadcast(payload []byte) {
 	sm.peerLock.RUnlock()
 
 	for _, peer := range peers {
-		go func(peer Peer) {
-			if err := peer.Send(payload); err != nil {
-				sm.logf("p2p: broadcast to %s failed: %v", peer.RemoteAddr(), err)
-			}
-		}(peer)
+		if err := peer.Send(payload); err != nil && !errors.Is(err, net.ErrClosed) && !errors.Is(err, ErrSendQueueFull) {
+			sm.logf("p2p: broadcast to %s failed: %v", peer.RemoteAddr(), err)
+		}
 	}
 }
 

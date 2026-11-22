@@ -215,7 +215,8 @@ func (app *FileShareApp) handleBlueprint(peer p2p.Peer, hash string, rawJSON []b
 		return fmt.Errorf("blueprint from a peer with no address")
 	}
 	if !app.pendingRequest(blueprintRequestKey{Addr: addr.String(), Hash: hash}) {
-		return fmt.Errorf("unexpected blueprint for %s from %s", hash, addr)
+		app.logf("file share app: ignoring unsolicited blueprint %s from %s", shortHash(hash), addr)
+		return nil
 	}
 
 	path, err := app.downloadPath(&b)

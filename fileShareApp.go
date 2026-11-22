@@ -46,6 +46,11 @@ type FileShareApp struct {
 	eventsDone bool
 	eventsOnce sync.Once
 
+	// disconnectHook lets the runtime clear dial tracking when a peer drops so
+	// discovery/manual reconnect loops can try again.
+	disconnectHookMu sync.RWMutex
+	disconnectHook   func(net.Addr)
+
 	mu sync.RWMutex
 }
 
@@ -99,6 +104,14 @@ func (app *FileShareApp) SetLogger(l Logger) {
 	app.loggerMu.Unlock()
 
 	app.swarm.SetLogger(l)
+}
+
+// SetDisconnectHook registers a callback for peer disconnects. The runtime uses
+// it to clear dial tracking so a dropped peer can be rediscovered/retried.
+func (app *FileShareApp) SetDisconnectHook(fn func(net.Addr)) {
+	app.disconnectHookMu.Lock()
+	app.disconnectHook = fn
+	app.disconnectHookMu.Unlock()
 }
 
 func (app *FileShareApp) logf(format string, args ...any) {
@@ -235,8 +248,8 @@ func peerAddrString(peer p2p.Peer) string {
 func (app *FileShareApp) onMessage(msg p2p.Message) error {
 	wm, err := parsePayload(msg.Payload)
 	if err != nil {
-		app.emit(Event{Type: Error, PeerAddr: peerAddrString(msg.Peer), Err: err})
-		return err
+		app.dropMalformedPeer(msg.Peer, msg.Payload, err)
+		return nil
 	}
 
 	var handlerErr error
@@ -255,9 +268,16 @@ func (app *FileShareApp) onMessage(msg p2p.Message) error {
 		handlerErr = app.handleBlueprint(msg.Peer, wm.Hash, wm.Body)
 	default:
 		handlerErr = fmt.Errorf("unknown message ID: %x", wm.Type)
+		app.dropMalformedPeer(msg.Peer, msg.Payload, handlerErr)
+		return nil
 	}
 
 	if handlerErr != nil {
+		// A dead peer surfaces as net.ErrClosed/ErrSendQueueFull; the transport
+		// is already tearing it down and the event noise is not useful to the UI.
+		if errors.Is(handlerErr, net.ErrClosed) || errors.Is(handlerErr, p2p.ErrSendQueueFull) {
+			return nil
+		}
 		s := app.session(wm.Hash)
 		infoHash, fileName := fileInfo(s)
 		app.emit(Event{
@@ -269,6 +289,19 @@ func (app *FileShareApp) onMessage(msg p2p.Message) error {
 		})
 	}
 	return handlerErr
+}
+
+func (app *FileShareApp) dropMalformedPeer(peer p2p.Peer, payload []byte, reason error) {
+	addr := peerAddrString(peer)
+	n := len(payload)
+	if n > 8 {
+		n = 8
+	}
+	app.logf("file share app: dropping peer %s: %v (len=%d first8=%x)", addr, reason, len(payload), payload[:n])
+	app.emit(Event{Type: Error, PeerAddr: addr, Err: reason})
+	if peer != nil {
+		_ = peer.Close()
+	}
 }
 
 // OnPeerConnect tells the peer about everything we can serve, then asks for
@@ -317,6 +350,13 @@ func (app *FileShareApp) OnPeerDisconnect(addr net.Addr) {
 		}
 	}
 	app.mu.Unlock()
+
+	app.disconnectHookMu.RLock()
+	hook := app.disconnectHook
+	app.disconnectHookMu.RUnlock()
+	if hook != nil {
+		hook(addr)
+	}
 
 	app.emit(Event{Type: PeerDisconnected, PeerAddr: addr.String()})
 }

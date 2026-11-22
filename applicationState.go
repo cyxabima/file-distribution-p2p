@@ -149,4 +149,9 @@ func (s *ApplicationState) RemovePeer(addr net.Addr) {
 
 	delete(s.peerBitfields, addr)
 	delete(s.bitfieldSent, addr.String())
+	for idx, req := range s.inFlight {
+		if req.PeerAddr != nil && req.PeerAddr.String() == addr.String() {
+			delete(s.inFlight, idx)
+		}
+	}
 }
