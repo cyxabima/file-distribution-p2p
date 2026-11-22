@@ -20,6 +20,14 @@ const (
 	defaultMsgChanBuffer = 64
 )
 
+func keepaliveInterval(idleTimeout time.Duration) time.Duration {
+	d := idleTimeout / 3
+	if d < 5*time.Second {
+		d = 5 * time.Second
+	}
+	return d
+}
+
 // ErrCodecPair is returned when only one half of the wire format is supplied.
 var ErrCodecPair = errors.New("p2p: Encoder and Decoder must be supplied together")
 
@@ -513,6 +521,23 @@ func (t *TCPTransport) handleConn(conn net.Conn, outbound bool) {
 	if err = conn.SetDeadline(time.Time{}); err != nil {
 		return
 	}
+
+	keepalive := time.NewTicker(keepaliveInterval(t.IdleTimeout))
+	defer keepalive.Stop()
+	go func() {
+		for {
+			select {
+			case <-keepalive.C:
+				if err := peer.Send(nil); err != nil {
+					return
+				}
+			case <-peer.done:
+				return
+			case <-t.done:
+				return
+			}
+		}
+	}()
 
 	for {
 		if err = conn.SetReadDeadline(time.Now().Add(t.IdleTimeout)); err != nil {
